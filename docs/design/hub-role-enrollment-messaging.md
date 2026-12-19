@@ -150,7 +150,7 @@ H2 の分岐は `Get-HubHost` の中の 1 か所だけに置き、次の目印�
 
 小文字化 → `[^a-z0-9-]` を `-` に → 連続する `-` を 1 つに → 先頭末尾の `-` を除く → 32 文字に切る → 末尾の `-` を除く → 2 文字未満なら `host-` ＋小文字 hex 6 文字（乱数）。
 
-例: `WIN-PEER` → `win-peer`、`Kento_PC.local` → `kento-pc-local`、`_` → `host-3fa91c`。
+例: `WIN-PEER` → `win-peer`、`Alice_PC.local` → `alice-pc-local`、`_` → `host-3fa91c`。
 
 ### 2.4 ssh config 生成で自分を除外する規則（`Register-PeerKey.ps1`・`install-bridge.sh`、担当 C1・C2）
 
