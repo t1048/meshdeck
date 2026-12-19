@@ -230,6 +230,7 @@ function Get-HubHost {
 
     $legacyEntry = $null
     foreach ($e in $entries) {
+        # MIGRATION(legacy-hub-id): look up the legacy hub id (see the role-less branch below).
         if ([string]::Equals([string]$e.Name, 'new-pc', [System.StringComparison]::Ordinal)) {
             $legacyEntry = $e
             break
@@ -898,18 +899,36 @@ function Get-LocalHostKey {
     param(
         [object]$Hosts
     )
+    # Spec 2.2 (m-7): Resolve-SelfHostId first; when empty fall back to the lowercased computer name.
+    $selfId = ''
+    try { $selfId = [string](Resolve-SelfHostId -Config $Hosts) } catch { $selfId = '' }
+    if (-not [string]::IsNullOrWhiteSpace($selfId)) { return $selfId }
     $comp = $env:COMPUTERNAME
     if ([string]::IsNullOrWhiteSpace($comp)) { $comp = 'localhost' }
-    if ($null -eq $Hosts) {
-        try { $Hosts = Get-BridgeHosts } catch { return $comp.ToLowerInvariant() }
-    }
-    $entries = @(Get-NormalizedHosts -Hosts $Hosts)
-    foreach ($e in $entries) {
-        if ([string]::Equals($e.Hostname, $comp, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return $e.Name
-        }
-    }
     return $comp.ToLowerInvariant()
+}
+
+function Get-PeerRootCandidatesScript {
+    # Spec 6.1 (M-5): PowerShell fragment, run on a Windows peer, that sets $meshdeckRoot to the first
+    # candidate root containing $Marker: (1) hosts.json bridgePath (2) %USERPROFILE%\meshdeck (3) legacy roots.
+    param(
+        [object]$HostEntry = $null,
+        [string]$Marker = 'runner\agent-runner.ps1'
+    )
+    $bridgePath = [string](Get-ObjectPropertyValue -Object $HostEntry -Names @('BridgePath', 'bridge_path') -Default '')
+    $items = @()
+    if (-not [string]::IsNullOrWhiteSpace($bridgePath)) {
+        $items += ("'" + ($bridgePath.Trim() -replace "'", "''") + "'")
+    }
+    $items += "(Join-Path `$env:USERPROFILE 'meshdeck')"
+    # MIGRATION(legacy-root): peers not yet moved to %USERPROFILE%\meshdeck. Remove once every peer is migrated.
+    $items += @("(Join-Path `$env:USERPROFILE 'Documents\PCsetup\bridge')", "(Join-Path `$env:USERPROFILE 'Documents\PCsetup')")
+    $markerQ = $Marker -replace "'", "''"
+    $lines = @(
+        "`$meshdeckRoot = `$null",
+        ("foreach (`$c in @(" + ($items -join ', ') + ")) { if (-not [string]::IsNullOrWhiteSpace(`$c) -and (Test-Path -LiteralPath (Join-Path `$c '" + $markerQ + "'))) { `$meshdeckRoot = `$c; break } }")
+    )
+    return ($lines -join "`n")
 }
 
 function Get-AgyCapability {
@@ -1394,39 +1413,13 @@ function Get-AllCapabilities {
                 $sshRes = Invoke-QuickProcess -FilePath 'ssh.exe' -Arguments $sshArgs -TimeoutMs 25000
             }
             else {
-                $remoteModCandidates = @()
-                if (-not [string]::IsNullOrWhiteSpace($entry.BridgePath)) {
-                    $remoteModCandidates += (Join-Path (Join-Path $entry.BridgePath 'lib') 'Capability.psm1')
-                }
-                if (-not [string]::IsNullOrWhiteSpace($entry.RepoPath)) {
-                    $remoteModCandidates += (Join-Path (Join-Path $entry.RepoPath 'lib') 'Capability.psm1')
-                    # legacy layout (bridge\ subfolder)
-                    $remoteModCandidates += (Join-Path (Join-Path (Join-Path $entry.RepoPath 'bridge') 'lib') 'Capability.psm1')
-                }
-                $remoteModCandidates += '$env:USERPROFILE\Documents\PCsetup\lib\Capability.psm1'
-                $remoteModCandidates += '$env:USERPROFILE\Documents\meshdeck\lib\Capability.psm1'
-                # legacy layout (bridge\ subfolder)
-                $remoteModCandidates += '$env:USERPROFILE\Documents\PCsetup\bridge\lib\Capability.psm1'
-                $remoteModCandidates += '$env:USERPROFILE\Documents\meshdeck\bridge\lib\Capability.psm1'
-
-                $quotedCandidates = @()
-                foreach ($c in $remoteModCandidates) {
-                    $escaped = $c -replace "'", "''"
-                    if ($c.StartsWith('$env:')) {
-                        $quotedCandidates += ('"' + $c + '"')
-                    }
-                    else {
-                        $quotedCandidates += ("'" + $escaped + "'")
-                    }
-                }
-                $candListExpr = ($quotedCandidates -join ', ')
+                # Spec 6.1 (M-5): bridgePath -> %USERPROFILE%\meshdeck -> legacy roots; first one with lib\Capability.psm1.
+                $rootPick = Get-PeerRootCandidatesScript -HostEntry $entry -Marker 'lib\Capability.psm1'
                 $remoteScript = @"
 `$ErrorActionPreference = 'Stop'
-`$found = `$null
-foreach (`$p in @($candListExpr)) {
-    if (Test-Path -LiteralPath `$p) { `$found = `$p; break }
-}
-if (-not `$found) { throw 'remote_capability_module_not_found' }
+$rootPick
+if (-not `$meshdeckRoot) { throw 'remote_capability_module_not_found' }
+`$found = Join-Path (Join-Path `$meshdeckRoot 'lib') 'Capability.psm1'
 Import-Module `$found -Force -DisableNameChecking | Out-Null
 Get-LocalCapabilities -HostName '$($entry.Name -replace "'", "''")' | ConvertTo-Json -Depth 6 -Compress
 "@
@@ -1778,5 +1771,6 @@ Export-ModuleMember -Function @(
     'Test-IsSelfHost',
     'Resolve-SelfHostId',
     'ConvertTo-HostId',
-    'Get-HubEndpoint'
+    'Get-HubEndpoint',
+    'Get-PeerRootCandidatesScript'
 )

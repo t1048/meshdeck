@@ -46,15 +46,12 @@ function Get-LocalHostNameKey {
     param(
         [object]$Hosts
     )
+    # Spec 2.2 (m-7): Resolve-SelfHostId first; when empty fall back to the lowercased computer name.
+    $selfId = ''
+    try { $selfId = [string](Resolve-SelfHostId -BridgeRoot $script:BridgeRoot -Config $Hosts) } catch { $selfId = '' }
+    if (-not [string]::IsNullOrWhiteSpace($selfId)) { return $selfId }
     $comp = $env:COMPUTERNAME
     if ([string]::IsNullOrWhiteSpace($comp)) { $comp = 'localhost' }
-    if ($null -ne $Hosts) {
-        foreach ($e in @(Get-NormalizedHosts -Hosts $Hosts)) {
-            if ([string]::Equals($e.Hostname, $comp, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return $e.Name
-            }
-        }
-    }
     return $comp.ToLowerInvariant()
 }
 
@@ -353,7 +350,7 @@ function Invoke-Status {
     $localKey = Get-LocalHostNameKey -Hosts $hosts
     $entries = @(Get-NormalizedHosts -Hosts $hosts)
 
-    Write-Output "=== Bridge Hosts (local: $localKey) ==="
+    Write-Output "=== MeshDeck Hosts (local: $localKey) ==="
     Write-Output ("{0,-12} {1,-8} {2,-7} {3,-10} {4,-12} {5,-16} {6,-9} {7}" -f 'HOST', 'PLATFORM', 'IDE-SSH', 'STATE', 'ALIAS', 'ADDR', 'TRANSPORT', 'REACHABLE')
     foreach ($e in $entries) {
         $plat = if ([string]::IsNullOrWhiteSpace($e.Platform)) { 'windows' } else { $e.Platform.ToLowerInvariant() }
@@ -977,12 +974,13 @@ function Invoke-Agent {
         }
         else {
             $jobB64 = [Convert]::ToBase64String((Get-Utf8NoBom).GetBytes(($requestObj | ConvertTo-Json -Depth 6)))
+            # Spec 6.1 (M-5): bridgePath -> %USERPROFILE%\meshdeck -> legacy roots; first one with runner\agent-runner.ps1.
+            $rootPick = Get-PeerRootCandidatesScript -HostEntry $resolved.Config -Marker 'runner\agent-runner.ps1'
             $remoteQueueScript = @"
 `$ErrorActionPreference = 'Stop'
-`$base = Join-Path `$env:USERPROFILE 'Documents\PCsetup\runner'
-if (-not (Test-Path -LiteralPath `$base)) { `$alt = Join-Path `$env:USERPROFILE 'Documents\meshdeck\runner'; if (Test-Path -LiteralPath `$alt) { `$base = `$alt } }
-# legacy layout (bridge\ subfolder)
-if (-not (Test-Path -LiteralPath `$base)) { foreach (`$leg in @('Documents\PCsetup\bridge\runner', 'Documents\meshdeck\bridge\runner')) { `$alt = Join-Path `$env:USERPROFILE `$leg; if (Test-Path -LiteralPath `$alt) { `$base = `$alt; break } } }
+$rootPick
+if (-not `$meshdeckRoot) { throw 'remote_runner_not_found: runner\agent-runner.ps1 not found under bridgePath, %USERPROFILE%\meshdeck or legacy roots' }
+`$base = Join-Path `$meshdeckRoot 'runner'
 `$q = Join-Path `$base 'queue'
 if (-not (Test-Path -LiteralPath `$q)) { New-Item -ItemType Directory -Path `$q -Force | Out-Null }
 `$bytes = [Convert]::FromBase64String('$jobB64')
@@ -1000,10 +998,9 @@ Write-Output 'QUEUED'
             $deadline = (Get-Date).AddSeconds($timeoutSec)
             while ((Get-Date) -lt $deadline) {
                 $pollScript = @"
-`$base = Join-Path `$env:USERPROFILE 'Documents\PCsetup\runner\done'
-if (-not (Test-Path -LiteralPath `$base)) { `$alt = Join-Path `$env:USERPROFILE 'Documents\meshdeck\runner\done'; if (Test-Path -LiteralPath `$alt) { `$base = `$alt } }
-# legacy layout (bridge\ subfolder)
-if (-not (Test-Path -LiteralPath `$base)) { foreach (`$leg in @('Documents\PCsetup\bridge\runner\done', 'Documents\meshdeck\bridge\runner\done')) { `$alt = Join-Path `$env:USERPROFILE `$leg; if (Test-Path -LiteralPath `$alt) { `$base = `$alt; break } } }
+$rootPick
+if (-not `$meshdeckRoot) { Write-Output 'PENDING'; exit 0 }
+`$base = Join-Path (Join-Path `$meshdeckRoot 'runner') 'done'
 `$rf = Join-Path `$base '$runId.result.json'
 if (-not (Test-Path -LiteralPath `$rf)) { Write-Output 'PENDING'; exit 0 }
 `$r = [IO.File]::ReadAllText(`$rf, [Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -1743,16 +1740,25 @@ function Invoke-GuiPw {
             if ($null -ne $resolved.PSObject.Properties['User'] -and -not [string]::IsNullOrWhiteSpace([string]$resolved.User)) {
                 $remoteUser = [string]$resolved.User
             }
+            $userArg = '"$(id -un)"'
             if (-not [string]::IsNullOrWhiteSpace($remoteUser)) {
-                $remoteCmd = 'sudo -n /usr/local/bin/pc-bridge-set-rustdesk-pw ' + (ConvertTo-PosixSingleQuoted -Value $remoteUser)
+                $userArg = ConvertTo-PosixSingleQuoted -Value $remoteUser
             }
-            else {
-                $remoteCmd = 'sudo -n /usr/local/bin/pc-bridge-set-rustdesk-pw "$(id -un)"'
+            # Spec 6.1: try the MeshDeck helper first; on failure retry the legacy helper exactly once.
+            $helpers = @('/usr/local/bin/meshdeck-set-rustdesk-pw')
+            # MIGRATION(legacy-rustdesk-helper): peers not yet migrated still have only the old helper/sudoers rule.
+            $helpers += '/usr/local/bin/pc-bridge-set-rustdesk-pw'
+            $res = $null
+            $errDetails = @()
+            foreach ($helper in $helpers) {
+                $remoteCmd = 'sudo -n ' + $helper + ' ' + $userArg
+                $res = Invoke-SshWithStdin -Alias $resolved.Alias -RemoteCommand $remoteCmd -StdinText ($pw + "`n") -TimeoutMs 60000
+                if ($res.ExitCode -eq 0) { break }
+                $errDetails += ("{0}: exit {1}: {2}" -f $helper, $res.ExitCode, ($res.Stderr.Trim() + ' ' + $res.Stdout.Trim()).Trim())
             }
-            $res = Invoke-SshWithStdin -Alias $resolved.Alias -RemoteCommand $remoteCmd -StdinText ($pw + "`n") -TimeoutMs 60000
             if ($res.ExitCode -ne 0) {
-                $errDetail = ($res.Stderr.Trim() + ' ' + $res.Stdout.Trim()).Trim()
-                throw "Failed to configure RustDesk password on Linux peer '$hostKey' (exit $($res.ExitCode)): $errDetail`nIf the helper wrapper or sudoers rule is missing, run on peer:`n  bash ~/PCsetup/setup/install-bridge.sh --repair-rustdesk --allow-bridge-sudo`n  (legacy layout: ~/PCsetup/bridge/setup/install-bridge.sh)"
+                $errDetail = ($errDetails -join '; ')
+                throw "Failed to configure RustDesk password on Linux peer '$hostKey' (exit $($res.ExitCode)): $errDetail`nIf the helper wrapper or sudoers rule is missing, run on peer:`n  bash ~/meshdeck/setup/install-bridge.sh --repair-rustdesk --allow-bridge-sudo"
             }
         }
         else {
@@ -1893,7 +1899,7 @@ function Invoke-Gui {
         }
         if (-not $portOk) {
             $fixHint = if ($resolved.Platform -eq 'linux') {
-                "Run on peer: bash ~/PCsetup/setup/install-bridge.sh --repair-rustdesk (legacy layout: ~/PCsetup/bridge/setup/install-bridge.sh)"
+                "Run on peer: bash ~/meshdeck/setup/install-bridge.sh --repair-rustdesk"
             } else {
                 "Run as Admin on peer: Install-Bridge.ps1 -RepairRustDesk"
             }
@@ -1925,8 +1931,60 @@ function Invoke-Gui {
     }
 }
 
+function Get-LegacyLeftoverWarnings {
+    # Spec 6.2 step 4: read-only scan for pre-MeshDeck names left on this machine. Never changes anything.
+    $warnings = @()
+    try {
+        # MIGRATION(legacy-names): old scheduled tasks (TwoPC-Bridge-AgentRunner etc.).
+        $oldTasks = @(Get-ScheduledTask -TaskName 'TwoPC-Bridge-*' -ErrorAction SilentlyContinue)
+        foreach ($t in $oldTasks) {
+            $warnings += "legacy scheduled task '$($t.TaskName)' still registered (re-run setup/Install-Bridge.ps1 or Unregister-ScheduledTask)"
+        }
+    }
+    catch { }
+    try {
+        # MIGRATION(legacy-names): old firewall rules.
+        $oldRules = @(Get-NetFirewallRule -Name 'TwoPC-Bridge-*' -ErrorAction SilentlyContinue)
+        foreach ($r in $oldRules) {
+            $warnings += "legacy firewall rule '$($r.Name)' still present (re-run setup/Install-Bridge.ps1 as Administrator)"
+        }
+    }
+    catch { }
+    $markerFiles = @(
+        (Join-Path (Join-Path $env:USERPROFILE '.ssh') 'config'),
+        (Join-Path (Join-Path $env:ProgramData 'ssh') 'sshd_config')
+    )
+    foreach ($f in $markerFiles) {
+        if ([string]::IsNullOrWhiteSpace($f)) { continue }
+        try {
+            if (-not (Test-Path -LiteralPath $f)) { continue }
+            $text = [System.IO.File]::ReadAllText($f)
+            # MIGRATION(legacy-names): old managed-block markers in ssh_config / sshd_config.
+            if ($text -match '#\s*BEGIN\s+TWO-PC-BRIDGE') {
+                $warnings += "legacy managed-block marker found in $f (re-run setup/Install-Bridge.ps1 / setup/Register-PeerKey.ps1)"
+            }
+        }
+        catch { }
+    }
+    try {
+        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        foreach ($item in @(([string]$userPath) -split ';')) {
+            $trimmed = $item.Trim().TrimEnd('\')
+            # MIGRATION(legacy-names): old bridge folder on the user PATH.
+            if ($trimmed.EndsWith('\PCsetup\bridge', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $warnings += "legacy User PATH entry '$trimmed' (re-run setup/Install-Bridge.ps1 to replace it with the MeshDeck root)"
+            }
+        }
+    }
+    catch { }
+    return $warnings
+}
+
 function Invoke-Doctor {
     param([string[]]$ArgsList)
+    foreach ($w in @(Get-LegacyLeftoverWarnings)) {
+        Write-Warning "doctor: $w"
+    }
     $testScript = Join-Path (Join-Path $PSScriptRoot 'setup') 'Test-Bridge.ps1'
     if (-not (Test-Path -LiteralPath $testScript)) {
         throw "Test-Bridge.ps1 not found at $testScript"

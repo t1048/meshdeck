@@ -32,7 +32,9 @@ function Write-Utf8NoBom {
 }
 
 function Install-RunnerTask {
-    $taskName = 'TwoPC-Bridge-AgentRunner'
+    $taskName = 'MeshDeck-AgentRunner'
+    # MIGRATION(legacy-task-name): remove the pre-MeshDeck task (it points at the old runner path) before registering the new one.
+    $legacyTaskName = 'TwoPC-Bridge-AgentRunner'
     $scriptPath = $PSCommandPath
     $psExe = 'powershell.exe'
     $pwsh = Get-Command -Name 'pwsh' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -46,6 +48,11 @@ function Install-RunnerTask {
     }
 
     try {
+        $legacyTask = Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue
+        if ($null -ne $legacyTask) {
+            Unregister-ScheduledTask -TaskName $legacyTaskName -Confirm:$false -ErrorAction Stop
+            Write-Output "Removed legacy Scheduled Task '$legacyTaskName'."
+        }
         $action = New-ScheduledTaskAction -Execute $psExe -Argument $argStr -WorkingDirectory $script:RunnerRoot
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
