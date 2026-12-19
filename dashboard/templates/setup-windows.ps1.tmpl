@@ -1,0 +1,192 @@
+$ErrorActionPreference = "Stop"
+
+function Test-IsAdmin {
+    $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object System.Security.Principal.WindowsPrincipal($id)
+    return $pr.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+if (-not (Test-IsAdmin)) {
+    Write-Host "ERROR: Please run this script in an Administrator PowerShell window." -ForegroundColor Red
+    exit 1
+}
+
+$serverUrl = {{SERVER_URL}}
+$enrollToken = {{ENROLL_TOKEN}}
+$zipSha256 = {{ZIP_SHA256}}
+$hubPubFingerprint = {{HUB_FINGERPRINT}}
+$targetHostId = {{TARGET_HOST_ID}}
+$destRoot = Join-Path $env:USERPROFILE "meshdeck"
+
+function Get-NormalizedFullPath {
+    param([string]$PathText)
+    return ([System.IO.Path]::GetFullPath($PathText)).TrimEnd([char]92).ToLowerInvariant()
+}
+
+# Spec 3.4-9 / 6.1 (M-6): refuse to extract when the destination overlaps the legacy repository.
+# MIGRATION(legacy-root): legacy Windows roots, remove once every peer has migrated.
+$legacyRoots = @((Join-Path $env:USERPROFILE "Documents\PCsetup"), (Join-Path $env:USERPROFILE "Documents\PCsetup\bridge"))
+$destNorm = Get-NormalizedFullPath $destRoot
+foreach ($legacy in $legacyRoots) {
+    $legNorm = Get-NormalizedFullPath $legacy
+    if ($destNorm -eq $legNorm -or $destNorm.StartsWith($legNorm + "\") -or $legNorm.StartsWith($destNorm + "\")) {
+        Write-Host "ERROR: destination overlaps the legacy repository ($legacy)" -ForegroundColor Red
+        exit 1
+    }
+}
+
+function ConvertTo-BootstrapHostId {
+    # Spec 2.3: lower-case, [^a-z0-9-] -> "-", squeeze "-", trim "-", 32 chars, fallback host-<6 hex>.
+    param([string]$Name)
+    $s = ([string]$Name).ToLowerInvariant() -replace "[^a-z0-9-]", "-"
+    $s = ($s -replace "-{2,}", "-").Trim("-")
+    if ($s.Length -gt 32) { $s = $s.Substring(0, 32).TrimEnd("-") }
+    if ($s.Length -lt 2) { $s = "host-" + ([guid]::NewGuid().ToString("N").Substring(0, 6)) }
+    return $s
+}
+
+function Get-KeyFingerprint {
+    param([string]$KeyPath)
+    $kg = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+    if ($null -eq $kg) { return "" }
+    $out = & $kg.Source -l -E sha256 -f $KeyPath 2>$null | Out-String
+    if ($out -match "(SHA256:[A-Za-z0-9+/=]+)") { return $Matches[1] }
+    return ""
+}
+
+$zipPath = Join-Path $env:TEMP ("meshdeck-setup-" + [guid]::NewGuid().ToString("N") + ".zip")
+$zipUrl = "$serverUrl/download/bridge-setup.zip?t=$enrollToken"
+Write-Host "==> Downloading MeshDeck setup package from $serverUrl/download/bridge-setup.zip" -ForegroundColor Cyan
+try {
+    Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+} catch {
+    Write-Host "ERROR: failed to download the setup package ($($_.Exception.Message)). Re-issue the command from the dashboard." -ForegroundColor Red
+    exit 1
+}
+
+$actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+if ($actualSha -ne $zipSha256) {
+    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+    Write-Host "ERROR: setup package hash mismatch (expected $zipSha256, got $actualSha). Re-issue the command from the dashboard." -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "==> Extracting to $destRoot" -ForegroundColor Cyan
+if (-not (Test-Path -LiteralPath $destRoot)) {
+    New-Item -ItemType Directory -Path $destRoot -Force | Out-Null
+}
+Expand-Archive -LiteralPath $zipPath -DestinationPath $destRoot -Force
+Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+
+$hubPub = Join-Path $destRoot "hub.pub"
+if (-not (Test-Path -LiteralPath $hubPub)) {
+    Write-Host "ERROR: hub.pub not found in the setup package." -ForegroundColor Red
+    exit 1
+}
+$actualFpr = Get-KeyFingerprint $hubPub
+if ([string]::IsNullOrWhiteSpace($actualFpr)) {
+    Write-Host "ERROR: could not compute the hub key fingerprint (ssh-keygen not found). Install the OpenSSH Client and retry." -ForegroundColor Red
+    exit 1
+}
+if ($actualFpr -cne $hubPubFingerprint) {
+    Write-Host "ERROR: hub key fingerprint mismatch (expected $hubPubFingerprint, got $actualFpr)." -ForegroundColor Red
+    exit 1
+}
+
+# Spec 3.4-5 (M-7): explicit confirmation; anything but y/yes cancels before installing or enrolling.
+Write-Host ""
+Write-Host "Hub SSH key fingerprint: $actualFpr   (verify it matches the dashboard)" -ForegroundColor Yellow
+$answer = Read-Host "Register this key to authorized_keys? [y/N]"
+$answerNorm = ([string]$answer).Trim().ToLowerInvariant()
+if ($answerNorm -ne "y" -and $answerNorm -ne "yes") {
+    Write-Host "Registration cancelled. Nothing was installed."
+    exit 1
+}
+
+$hostId = $targetHostId
+if ([string]::IsNullOrWhiteSpace($hostId)) { $hostId = ConvertTo-BootstrapHostId $env:COMPUTERNAME }
+$installScript = Join-Path $destRoot "setup\Install-Bridge.ps1"
+$registerScript = Join-Path $destRoot "setup\Register-PeerKey.ps1"
+if (-not (Test-Path -LiteralPath $installScript)) {
+    Write-Host "ERROR: Install-Bridge.ps1 not found at $installScript" -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "==> Running Install-Bridge.ps1 -HostId $hostId" -ForegroundColor Cyan
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript -HostId $hostId
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "ERROR: Install-Bridge.ps1 exited with code $LASTEXITCODE" -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "==> Registering the hub public key (Register-PeerKey.ps1 -HostId $hostId)" -ForegroundColor Cyan
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $registerScript -HostId $hostId -PeerPubKeyPath $hubPub
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "ERROR: Register-PeerKey.ps1 exited with code $LASTEXITCODE" -ForegroundColor Red
+    exit 1
+}
+
+$localPubPath = Join-Path (Join-Path $env:USERPROFILE ".ssh") "id_ed25519_bridge.pub"
+if (-not (Test-Path -LiteralPath $localPubPath)) {
+    Write-Host "ERROR: this PC's public key was not found at $localPubPath" -ForegroundColor Red
+    exit 1
+}
+$localPubKey = ([System.IO.File]::ReadAllText($localPubPath, [System.Text.Encoding]::UTF8)).Trim()
+
+$enrollLan = ""
+$enrollMac = ""
+try {
+    $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Sort-Object -Property RouteMetric, InterfaceMetric | Select-Object -First 1
+    if ($null -ne $route) {
+        $ipObj = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | Select-Object -First 1
+        if ($null -ne $ipObj) { $enrollLan = [string]$ipObj.IPAddress }
+        $nic = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $nic -and $nic.MacAddress) { $enrollMac = ([string]$nic.MacAddress).Replace("-", ":") }
+    }
+} catch { }
+$enrollTs = ""
+try {
+    if (Get-Command tailscale -ErrorAction SilentlyContinue) {
+        $tsJson = & tailscale status --json 2>$null | Out-String
+        if (-not [string]::IsNullOrWhiteSpace($tsJson)) {
+            $tsObj = $tsJson | ConvertFrom-Json
+            if ($tsObj -and $tsObj.Self -and $tsObj.Self.DNSName) {
+                # Spec 3.7 (m-9): only the first label of Self.DNSName.
+                $enrollTs = ([string]$tsObj.Self.DNSName).TrimEnd(".").Split(".")[0]
+            }
+        }
+    }
+} catch { }
+$enrollOs = "Windows"
+try {
+    $osInfo = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if ($osInfo -and $osInfo.Caption) { $enrollOs = ([string]$osInfo.Caption).Trim() }
+} catch { }
+if ($enrollOs.Length -gt 64) { $enrollOs = $enrollOs.Substring(0, 64) }
+$enrollBody = [ordered]@{
+    platform = "windows"
+    hostId = $hostId
+    hostname = [string]$env:COMPUTERNAME
+    user = [string]$env:USERNAME
+    lan = $enrollLan
+    tailscale = $enrollTs
+    mac = $enrollMac
+    os = $enrollOs
+    publicKey = $localPubKey
+}
+$enrollJson = $enrollBody | ConvertTo-Json -Compress
+Write-Host "==> Sending enrollment to $serverUrl/api/enroll" -ForegroundColor Cyan
+try {
+    $enrollRes = Invoke-RestMethod -Method Post -Uri "$serverUrl/api/enroll" -Headers @{ "X-MeshDeck-Enroll-Token" = $enrollToken } -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($enrollJson)) -TimeoutSec 15
+} catch {
+    $detail = $_.Exception.Message
+    try { if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $detail = $_.ErrorDetails.Message } } catch { }
+    Write-Host "ERROR: enrollment failed: $detail" -ForegroundColor Red
+    exit 1
+}
+
+$ownFpr = Get-KeyFingerprint $localPubPath
+Write-Host ""
+Write-Host "Enrollment sent (pendingId=$($enrollRes.pendingId), suggested ID=$($enrollRes.suggestedId))." -ForegroundColor Green
+Write-Host "This PC's SSH key fingerprint: $ownFpr" -ForegroundColor Yellow
+Write-Host "Open $serverUrl/ and approve this PC only after checking that the fingerprint on the approval card is the same." -ForegroundColor Cyan

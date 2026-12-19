@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVER_URL='{{SERVER_URL}}'
+ENROLL_TOKEN='{{ENROLL_TOKEN}}'
+ZIP_SHA256='{{ZIP_SHA256}}'
+HUB_FPR='{{HUB_FINGERPRINT}}'
+TARGET_HOST_ID='{{TARGET_HOST_ID}}'
+DEST_ROOT="$HOME/meshdeck"
+INSTALL_SH="$DEST_ROOT/setup/install-bridge.sh"
+PC_SH="$DEST_ROOT/pc.sh"
+HUB_PUBKEY="$DEST_ROOT/hub.pub"
+
+# Spec 3.4-9 / 6.1 (M-6): refuse to extract when the destination overlaps the legacy repository.
+# MIGRATION(legacy-root): legacy Linux roots, remove once every peer has migrated.
+dest_norm="${DEST_ROOT%/}"
+for legacy in "$HOME/PCsetup" "$HOME/PCsetup/bridge"; do
+    leg_norm="${legacy%/}"
+    if [ "$dest_norm" = "$leg_norm" ] || [ "${dest_norm#"$leg_norm"/}" != "$dest_norm" ] || [ "${leg_norm#"$dest_norm"/}" != "$leg_norm" ]; then
+        echo "ERROR: destination overlaps the legacy repository ($legacy)" >&2
+        exit 1
+    fi
+done
+
+ZIP_PATH="$(mktemp /tmp/meshdeck-setup.XXXXXX)"
+trap 'rm -f "$ZIP_PATH"' EXIT
+ZIP_URL="$SERVER_URL/download/bridge-setup.zip?t=$ENROLL_TOKEN"
+echo "==> Downloading MeshDeck setup package from $SERVER_URL/download/bridge-setup.zip"
+if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$ZIP_URL" -o "$ZIP_PATH"
+elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$ZIP_PATH" "$ZIP_URL"
+else
+    echo "ERROR: curl or wget is required." >&2
+    exit 1
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(sha256sum "$ZIP_PATH" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+else
+    echo "ERROR: sha256sum or shasum is required." >&2
+    exit 1
+fi
+ACTUAL_SHA="$(printf '%s' "$ACTUAL_SHA" | tr '[:upper:]' '[:lower:]')"
+if [ "$ACTUAL_SHA" != "$ZIP_SHA256" ]; then
+    echo "ERROR: setup package hash mismatch (expected $ZIP_SHA256, got $ACTUAL_SHA). Re-issue the command from the dashboard." >&2
+    exit 1
+fi
+
+echo "==> Extracting package to $DEST_ROOT"
+mkdir -p "$DEST_ROOT"
+if command -v unzip >/dev/null 2>&1; then
+    unzip -o "$ZIP_PATH" -d "$DEST_ROOT" >/dev/null
+elif command -v python3 >/dev/null 2>&1; then
+    python3 -m zipfile -e "$ZIP_PATH" "$DEST_ROOT"
+else
+    echo "ERROR: unzip or python3 is required to extract the setup package." >&2
+    exit 1
+fi
+
+if [ ! -f "$HUB_PUBKEY" ]; then
+    echo "ERROR: hub.pub not found in the setup package." >&2
+    exit 1
+fi
+if ! command -v ssh-keygen >/dev/null 2>&1; then
+    echo "ERROR: ssh-keygen is required to verify the hub key (install openssh-client)." >&2
+    exit 1
+fi
+ACTUAL_FPR="$(ssh-keygen -l -E sha256 -f "$HUB_PUBKEY" | awk '{print $2}')"
+if [ "$ACTUAL_FPR" != "$HUB_FPR" ]; then
+    echo "ERROR: hub key fingerprint mismatch (expected $HUB_FPR, got $ACTUAL_FPR)." >&2
+    exit 1
+fi
+
+# Spec 3.4-5 (M-7): stdin is this script under curl|bash, so ask on /dev/tty. No --yes.
+echo ""
+echo "Hub SSH key fingerprint: $ACTUAL_FPR   (verify it matches the dashboard)"
+if ! { exec 3</dev/tty; } 2>/dev/null; then
+    echo "ERROR: cannot read the confirmation from /dev/tty. Run the command in an interactive terminal." >&2
+    exit 1
+fi
+printf '%s' "Register this key to authorized_keys? [y/N] " > /dev/tty
+ans=""
+read -r ans <&3 || ans=""
+exec 3<&-
+ans_lc="$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ "$ans_lc" != "y" ] && [ "$ans_lc" != "yes" ]; then
+    echo "Registration cancelled. Nothing was installed."
+    exit 1
+fi
+
+if [ ! -f "$INSTALL_SH" ]; then
+    echo "ERROR: install-bridge.sh not found at $INSTALL_SH" >&2
+    exit 1
+fi
+chmod +x "$INSTALL_SH"
+if [ -f "$PC_SH" ]; then chmod +x "$PC_SH"; fi
+
+set -- --peer-pubkey "$HUB_PUBKEY" --hub-url "$SERVER_URL" --enroll-token "$ENROLL_TOKEN" --no-sleep
+if [ -n "$TARGET_HOST_ID" ]; then
+    set -- --host-id "$TARGET_HOST_ID" "$@"
+fi
+echo "==> Running install-bridge.sh"
+bash "$INSTALL_SH" "$@"
+
+OWN_PUB="$HOME/.ssh/id_ed25519_bridge.pub"
+echo ""
+echo "======================================================="
+echo "Linux setup finished!"
+if [ -f "$OWN_PUB" ]; then
+    echo "This PC's SSH key fingerprint: $(ssh-keygen -l -E sha256 -f "$OWN_PUB" | awk '{print $2}')"
+fi
+echo "Open the MeshDeck Dashboard and approve this PC only after checking that"
+echo "the fingerprint on the approval card is the same:"
+echo "  $SERVER_URL/"
+echo "======================================================="
