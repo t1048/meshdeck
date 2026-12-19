@@ -1560,6 +1560,27 @@
   </div>
 </div>
 
+<!-- One-time manual login command for a message token (spec 5.6: shown once, never again) -->
+<div id="msgLoginBackdrop" class="backdrop hidden" style="z-index: 95;" role="dialog" aria-modal="true" aria-labelledby="msgLoginTitle">
+  <div class="modal" style="max-width: 680px;">
+    <div class="modal-head">
+      <h2 id="msgLoginTitle" class="modal-title">メッセージトークンを手動で設定してください</h2>
+      <button type="button" id="msgLoginCloseXBtn" class="btn-xs btn-ghost" aria-label="閉じる">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="msgLoginLead" style="font-size:0.84rem;"></div>
+      <div class="code-row">
+        <pre id="msgLoginCmd" class="code-box"></pre>
+        <button type="button" id="msgLoginCopyBtn" class="btn-xs">コピー</button>
+      </div>
+      <div class="alert alert-warn">このコマンドはこの 1 回だけ表示されます（ハブには保存されず、閉じると再表示できません）。分からなくなったら、ホストカードの「メッセージトークン再発行」で発行し直してください。</div>
+      <div style="display:flex; justify-content:flex-end;">
+        <button type="button" id="msgLoginCloseBtn" class="btn-sm btn-primary">閉じる</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Slide-Over PC Detail Drawer -->
 <div id="detailDrawerBackdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drawerHostTitle">
   <div class="drawer">
@@ -2175,6 +2196,17 @@
           triggerHostWake(hostId, wakeBtn);
         });
         foot.appendChild(wakeBtn);
+
+        var msgTokBtn = document.createElement("button");
+        msgTokBtn.type = "button";
+        msgTokBtn.className = "btn-xs";
+        msgTokBtn.textContent = "メッセージトークン再発行";
+        msgTokBtn.disabled = !state.authorized;
+        msgTokBtn.title = state.authorized ? "このホストのメッセージトークンを発行し直し、ピアの state/hub-link.json に配送します（旧トークンは失効）" : "認証が必要です";
+        msgTokBtn.addEventListener("click", function () {
+          triggerMsgTokenReissue(hostId, msgTokBtn);
+        });
+        foot.appendChild(msgTokBtn);
       }
 
       var spacer = document.createElement("span");
@@ -2215,6 +2247,57 @@
       })
       .catch(function (err) {
         showToast("疎通確認エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        if (btn) {
+          btn.textContent = orig;
+          btn.disabled = !state.authorized;
+        }
+      });
+  }
+
+  /* Message tokens (spec 5.6): the manual login command is shown once and never kept in state. */
+  function showManualLoginOnce(hostId, command) {
+    if (!command) return;
+    el("msgLoginLead").textContent = hostId + " への自動配送（SSH で state/hub-link.json を書き込み）に失敗しました。" + hostId + " の端末で次のコマンドを実行してください。";
+    el("msgLoginCmd").textContent = command;
+    el("msgLoginBackdrop").classList.remove("hidden");
+  }
+
+  function closeManualLogin() {
+    el("msgLoginCmd").textContent = "";
+    el("msgLoginLead").textContent = "";
+    el("msgLoginBackdrop").classList.add("hidden");
+  }
+
+  function handleMsgTokenResult(hostId, j) {
+    if (!j || j.msgTokenDelivered === undefined) return;
+    if (j.msgTokenDelivered) {
+      showToast(hostId + " にメッセージトークンを配送しました", "ok");
+    } else if (j.manualLoginCommand) {
+      showManualLoginOnce(hostId, j.manualLoginCommand);
+    } else {
+      showToast(hostId + " のメッセージトークンを発行できませんでした" + (j.error ? " (" + j.error + ")" : ""), "err");
+    }
+  }
+
+  function triggerMsgTokenReissue(hostId, btn) {
+    if (!window.confirm(hostId + " のメッセージトークンを発行し直しますか？\n今のトークンは使えなくなります。配送には最大 15 秒かかります。")) return;
+    var orig = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "発行中...";
+    }
+    apiPost("/api/hosts/msg-token", { id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("再発行失敗 (" + hostId + "): " + (r.json.error || ("HTTP " + r.status)) + (r.json.message ? " - " + r.json.message : ""), "err");
+          return;
+        }
+        handleMsgTokenResult(r.json.id || hostId, r.json);
+      })
+      .catch(function (err) {
+        showToast("再発行エラー: " + err.message, "err");
       })
       .finally(function () {
         if (btn) {
@@ -3138,6 +3221,7 @@
         renderWizardPending(true);
         renderWizardStep3();
         showToast("ホスト '" + state.lastApproved.id + "' を承認して登録しました", "ok");
+        handleMsgTokenResult(state.lastApproved.id, j);
         fetchStatus();
       })
       .catch(function (err) {
@@ -3787,6 +3871,12 @@
       if (ev.target === el("addPcBackdrop")) closeAddModal();
     });
 
+    el("msgLoginCloseBtn").addEventListener("click", closeManualLogin);
+    el("msgLoginCloseXBtn").addEventListener("click", closeManualLogin);
+    el("msgLoginCopyBtn").addEventListener("click", function () {
+      copyText(el("msgLoginCmd").textContent, el("msgLoginCopyBtn"));
+    });
+
     el("closeDrawerBtn").addEventListener("click", closeDetailDrawer);
     el("detailDrawerBackdrop").addEventListener("click", function (ev) {
       if (ev.target === el("detailDrawerBackdrop")) closeDetailDrawer();
@@ -3796,6 +3886,7 @@
       if (ev.key === "Escape") {
         if (!el("detailDrawerBackdrop").classList.contains("hidden")) closeDetailDrawer();
         if (!el("addPcBackdrop").classList.contains("hidden")) closeAddModal();
+        if (!el("msgLoginBackdrop").classList.contains("hidden")) closeManualLogin();
       }
     });
 

@@ -74,11 +74,13 @@ function Invoke-RawHttp {
         [string]$Uri,
         [string]$BodyJson = '',
         [hashtable]$Headers = @{},
-        [switch]$NoAuth
+        [switch]$NoAuth,
+        [int]$TimeoutMs = 10000
     )
     $req = [System.Net.HttpWebRequest]::Create($Uri)
     $req.Method = $Method
-    $req.Timeout = 10000
+    $req.Timeout = $TimeoutMs
+    $req.ReadWriteTimeout = $TimeoutMs
     # Loopback is no longer implicitly authorized (spec 4.2-4): send the management token header.
     if (-not $NoAuth -and -not [string]::IsNullOrEmpty($script:DashToken)) {
         $req.Headers['X-MeshDeck-Token'] = $script:DashToken
@@ -184,7 +186,10 @@ exit 0
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script:ServerScript`" -Port $testPort -BridgeRoot `"$tmpRoot`""
+    # Empty ssh_config for hub-link.json delivery (spec 5.6): approving a host must never reach a real peer.
+    $emptySshConfig = Join-Path $tmpParent 'ssh_config_empty'
+    [System.IO.File]::WriteAllText($emptySshConfig, '', $utf8NoBom)
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script:ServerScript`" -Port $testPort -BridgeRoot `"$tmpRoot`" -SshConfigFile `"$emptySshConfig`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -316,7 +321,9 @@ exit 0
         Assert-True ($res.Text.Contains('/api/enroll')) 'setup-windows.ps1 must auto-enroll to /api/enroll'
         Assert-True ($res.Text.Contains('X-MeshDeck-Enroll-Token')) 'setup-windows.ps1 must send X-MeshDeck-Enroll-Token'
         Assert-True ($res.Text.Contains('Join-Path $env:USERPROFILE "meshdeck"')) 'setup-windows.ps1 must extract to %USERPROFILE%\meshdeck'
-        Assert-True (-not $res.Text.Contains('Documents\PCsetup"')) 'setup-windows.ps1 must not extract to Documents\PCsetup'
+        # Spec 3.4-9: the old Documents\PCsetup root is referenced on purpose (duplicate-install detection); the
+        # extraction target itself must be %USERPROFILE%\meshdeck.
+        Assert-True ($res.Text.Contains('$destRoot = Join-Path $env:USERPROFILE "meshdeck"')) 'setup-windows.ps1 must set $destRoot to %USERPROFILE%\meshdeck'
     }
 
     # Test (d): POST /api/enroll needs a token, never replaces an existing pending entry, and flags duplicateOf (spec 3.7)
@@ -381,7 +388,8 @@ exit 0
             id = 'mint-laptop'
         } | ConvertTo-Json -Compress)
 
-        $res = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/pending/approve" -BodyJson $approveBody
+        # Spec 5.6: approve also issues a message token and tries the SSH delivery (up to ~30 s in total).
+        $res = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/pending/approve" -BodyJson $approveBody -TimeoutMs 45000
         Assert-Equal $res.StatusCode 200 'Approve status'
         $obj = $res.Text | ConvertFrom-Json
         Assert-True ([bool]$obj.ok) 'Approve ok=true'
