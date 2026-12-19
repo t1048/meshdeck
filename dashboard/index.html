@@ -158,6 +158,24 @@
     gap: 8px;
   }
 
+  /* Hub status banners (spec 1.3 H2/H4/H5) */
+  .hub-banner {
+    padding: 9px 20px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    text-align: center;
+  }
+  .hub-banner-none {
+    background: var(--err-bg);
+    border-bottom: 1px solid rgba(248, 113, 113, 0.5);
+    color: #fecaca;
+  }
+  .hub-banner-legacy {
+    background: var(--warn-bg);
+    border-bottom: 1px solid rgba(251, 191, 36, 0.4);
+    color: #fef3c7;
+  }
+
   /* Main Container & Navigation */
   .container {
     max-width: 1320px;
@@ -1148,6 +1166,9 @@
   </div>
 </header>
 
+<!-- Hub status banner: red = hub not configured, yellow = legacy hub id -->
+<div id="hubStatusBanner" class="hub-banner hidden" role="status"></div>
+
 <!-- Conditional 1-line Pending Banner -->
 <div id="pendingBanner" class="pending-banner hidden">
   <div class="pending-banner-inner">
@@ -1411,7 +1432,8 @@
 
         <hr style="border:0; border-top:1px solid var(--border); margin:18px 0;">
 
-        <h3 style="margin:0 0 6px; font-size:0.9rem;">ハブ PC の公開鍵（new-pc.pub）</h3>
+        <h3 style="margin:0 0 6px; font-size:0.9rem;">ハブ PC の公開鍵（hub.pub）</h3>
+        <div id="hubFingerprintText" class="muted mono" style="font-size:0.76rem; margin-bottom:6px;"></div>
         <div class="code-row">
           <pre id="hubPubKeyPre" class="code-box">(読み込み中...)</pre>
           <button type="button" id="copyHubPubKeyBtn" class="btn-xs">コピー</button>
@@ -1464,7 +1486,7 @@
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
               <a class="btn-link btn-xs" href="/download/bridge-setup.zip" download>bridge-setup.zip をダウンロード</a>
-              <a class="btn-link btn-xs" href="/download/new-pc.pub" download>new-pc.pub をダウンロード</a>
+              <a class="btn-link btn-xs" href="/download/hub.pub" download>hub.pub をダウンロード</a>
               <span id="wizardZipMeta" class="muted mono" style="font-size:0.74rem;"></span>
             </div>
           </div>
@@ -1520,8 +1542,7 @@
 (function () {
   "use strict";
 
-  var TOKEN_STORAGE_KEY = "pc_bridge_dashboard_token";
-  var LEGACY_TOKEN_KEY = "pc_bridge_token";
+  var TOKEN_STORAGE_KEY = "meshdeck_dashboard_token";
   var POLL_INTERVAL_MS = 15000;
 
   var QUICK_COMMANDS = [
@@ -1537,8 +1558,12 @@
 
   var state = {
     token: "",
+    tokenFromStatus: false,
+    statusRetryUsed: false,
     isLocal: false,
     authorized: false,
+    hub: null,
+    hubPubKeyLoaded: false,
     lanUrl: "",
     tailscaleUrl: "",
     hosts: [],
@@ -1658,17 +1683,38 @@
   }
 
   function loadInitialToken() {
+    // Spec 4.3: ?token= is read once, stored, and removed from the address bar right away.
+    var hadQueryToken = false;
     try {
       var params = new URLSearchParams(window.location.search);
       var qTok = params.get("token");
-      if (qTok && qTok.trim()) {
-        state.token = qTok.trim();
-        localStorage.setItem(TOKEN_STORAGE_KEY, state.token);
-        return;
+      if (qTok !== null) {
+        hadQueryToken = true;
+        if (qTok.trim()) {
+          state.token = qTok.trim();
+          try { localStorage.setItem(TOKEN_STORAGE_KEY, state.token); } catch (e) {}
+        }
       }
-      var stored = localStorage.getItem(TOKEN_STORAGE_KEY) || localStorage.getItem(LEGACY_TOKEN_KEY);
-      if (stored && stored.trim()) {
-        state.token = stored.trim();
+    } catch (e) {}
+    if (hadQueryToken) {
+      try { history.replaceState(null, "", location.pathname + location.hash); } catch (e) {}
+    }
+    try {
+      // MIGRATION(legacy-token-key): move pc_bridge_dashboard_token / pc_bridge_token to meshdeck_dashboard_token, then delete them.
+      var legacyKeys = ["pc_bridge_dashboard_token", "pc_bridge_token"]; // MIGRATION(legacy-token-key)
+      var current = localStorage.getItem(TOKEN_STORAGE_KEY);
+      legacyKeys.forEach(function (k) {
+        var v = localStorage.getItem(k);
+        if (v !== null) {
+          if (!current && v.trim()) {
+            current = v.trim();
+            localStorage.setItem(TOKEN_STORAGE_KEY, current);
+          }
+          localStorage.removeItem(k);
+        }
+      });
+      if (!state.token && current && current.trim()) {
+        state.token = current.trim();
       }
     } catch (e) {}
   }
@@ -1679,7 +1725,7 @@
       Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
     }
     if (state.token) {
-      h["X-Bridge-Token"] = state.token;
+      h["X-MeshDeck-Token"] = state.token;
     }
     return h;
   }
@@ -1849,7 +1895,7 @@
     hosts.forEach(function (h) {
       var hostId = h.id || h.name || "unknown";
       var platform = String(h.platform || "windows").toLowerCase();
-      var isHub = (h.role === "hub") || (hostId === "new-pc");
+      var isHub = (h.role === "hub");
       var isOnline = !!(h.reachable22 || h.isLocal);
       var canRemoteIde = (platform === "linux" || !!h.antigravityRemoteSsh);
       var hasMac = !!(h.mac && String(h.mac).trim());
@@ -2530,7 +2576,7 @@
     if (prevPeer && Array.prototype.some.call(peerSel.options, function (o) { return o.value === prevPeer; })) {
       peerSel.value = prevPeer;
     } else {
-      var firstPeer = hosts.find(function (h) { return h.role !== "hub" && (h.id || h.name) !== "new-pc"; });
+      var firstPeer = hosts.find(function (h) { return h.role !== "hub"; });
       if (firstPeer) peerSel.value = firstPeer.id || firstPeer.name;
     }
   }
@@ -2978,7 +3024,7 @@
 
     var hostId = h.id || h.name;
     var platform = String(h.platform || "windows").toLowerCase();
-    var isHub = (h.role === "hub") || (hostId === "new-pc");
+    var isHub = (h.role === "hub");
     var isOnline = !!(h.reachable22 || h.isLocal);
 
     el("drawerHostTitle").textContent = hostId;
@@ -3312,7 +3358,12 @@
     state.authorized = !!data.authorized;
     if (data.lanUrl) state.lanUrl = data.lanUrl;
     if (data.tailscaleUrl) state.tailscaleUrl = data.tailscaleUrl;
-    if (data.isLocal && data.token) state.token = data.token;
+    if (data.token) {
+      // Spec 4.3: a loopback token is kept in memory only (never written to localStorage).
+      state.token = data.token;
+      state.tokenFromStatus = true;
+    }
+    state.hub = data.hub || null;
     state.hosts = Array.isArray(data.hosts) ? data.hosts : [];
     state.pendingHosts = Array.isArray(data.pendingHosts) ? data.pendingHosts : [];
     state.capabilities = Array.isArray(data.capabilities) ? data.capabilities : (data.capabilities ? [data.capabilities] : []);
@@ -3323,10 +3374,10 @@
 
     // Auth badge & settings
     var authBadge = el("authStatusBadge");
-    if (state.isLocal) {
+    if (state.isLocal && state.authorized) {
       authBadge.className = "badge badge-ok";
       authBadge.textContent = "ローカル認証";
-      el("settingsAuthNote").textContent = "ローカル接続のため自動認証済み";
+      el("settingsAuthNote").textContent = "ローカル接続のためトークンを自動取得しました";
       el("remoteTokenSection").classList.add("hidden");
       if (state.token) {
         el("localTokenDetails").classList.remove("hidden");
@@ -3348,7 +3399,9 @@
 
     el("lanUrlVal").textContent = state.lanUrl;
     el("tsUrlVal").textContent = state.tailscaleUrl;
-    el("hubPubKeyPre").textContent = data.newPcPubKey || "(new-pc の公開鍵が見つかりません)";
+    renderHubStatusBanner();
+    el("hubFingerprintText").textContent = (state.hub && state.hub.fingerprint) ? ("指紋: " + state.hub.fingerprint) : "";
+    loadHubPubKey(false);
 
     var zipText = data.setupZipExists
       ? ("zip: " + formatBytes(data.setupZipSize))
@@ -3375,13 +3428,58 @@
     if (state.drawerHostId) renderDetailDrawer();
   }
 
+  function renderHubStatusBanner() {
+    var banner = el("hubStatusBanner");
+    var st = state.hub ? String(state.hub.status || "") : "";
+    banner.className = "hub-banner hidden";
+    banner.textContent = "";
+    if (st === "none" || st === "ambiguous") {
+      banner.className = "hub-banner hub-banner-none";
+      banner.textContent = (st === "ambiguous")
+        ? "ハブが未設定です: config/hosts.json に role:\"hub\" のホストが複数あります。1 台だけにしてください。"
+        : "ハブが未設定です: config/hosts.json のハブ PC の行に \"role\": \"hub\" を追加してください。";
+    } else if (st === "legacy") {
+      banner.className = "hub-banner hub-banner-legacy";
+      banner.textContent = "旧形式の設定でハブ（" + (state.hub.id || "") + "）を判定しています。config/hosts.json のこの行に \"role\": \"hub\" を追加してください。";
+    }
+  }
+
+  function loadHubPubKey(force) {
+    // The hub public key is not secret; it is read from /download/hub.pub (no auth).
+    if (state.hubPubKeyLoaded && !force) return;
+    state.hubPubKeyLoaded = true;
+    fetch("/download/hub.pub", { method: "GET", cache: "no-store" })
+      .then(function (res) {
+        return res.text().then(function (txt) { return { ok: res.ok, text: txt }; });
+      })
+      .then(function (r) {
+        el("hubPubKeyPre").textContent = (r.ok && r.text.trim()) ? r.text.trim() : "(ハブの公開鍵が見つかりません)";
+      })
+      .catch(function () {
+        state.hubPubKeyLoaded = false;
+        el("hubPubKeyPre").textContent = "(ハブの公開鍵を取得できませんでした)";
+      });
+  }
+
   function fetchStatus() {
     var btn = el("refreshBtn");
     btn.disabled = true;
     return apiGet("/api/status")
       .then(function (r) {
         if (!r.ok) throw new Error("HTTP " + r.status);
-        applyStatus(r.json);
+        var data = r.json || {};
+        // Spec 4.3 (M-2): the first call has no token. If loopback hands one out and we are not authorized yet,
+        // call /api/status exactly once more with the token header. Never loop.
+        if (!data.authorized && data.token && !state.statusRetryUsed) {
+          state.statusRetryUsed = true;
+          state.token = data.token;
+          state.tokenFromStatus = true;
+          return apiGet("/api/status").then(function (r2) {
+            if (!r2.ok) throw new Error("HTTP " + r2.status);
+            applyStatus(r2.json || {});
+          });
+        }
+        applyStatus(data);
       })
       .catch(function (err) {
         el("connDot").className = "status-dot offline";
@@ -3464,15 +3562,16 @@
     el("saveTokenBtn").addEventListener("click", function () {
       var val = el("tokenInput").value.trim();
       state.token = val;
+      state.tokenFromStatus = false;
       try { localStorage.setItem(TOKEN_STORAGE_KEY, val); } catch (e) {}
       el("tokenInput").value = "";
       fetchStatus();
     });
     el("clearTokenBtn").addEventListener("click", function () {
       state.token = "";
+      state.tokenFromStatus = false;
       try {
         localStorage.removeItem(TOKEN_STORAGE_KEY);
-        localStorage.removeItem(LEGACY_TOKEN_KEY);
       } catch (e) {}
       el("tokenInput").value = "";
       fetchStatus();

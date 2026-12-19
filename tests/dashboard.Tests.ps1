@@ -7,6 +7,7 @@ $script:ServerScript = Join-Path (Join-Path $script:RepoBridgeRoot 'dashboard') 
 $script:Passed = 0
 $script:Failed = 0
 $script:Failures = @()
+$script:DashToken = ''
 
 function Invoke-TestCase {
     param(
@@ -72,11 +73,16 @@ function Invoke-RawHttp {
         [string]$Method = 'GET',
         [string]$Uri,
         [string]$BodyJson = '',
-        [hashtable]$Headers = @{}
+        [hashtable]$Headers = @{},
+        [switch]$NoAuth
     )
     $req = [System.Net.HttpWebRequest]::Create($Uri)
     $req.Method = $Method
     $req.Timeout = 10000
+    # Loopback is no longer implicitly authorized (spec 4.2-4): send the management token header.
+    if (-not $NoAuth -and -not [string]::IsNullOrEmpty($script:DashToken)) {
+        $req.Headers['X-MeshDeck-Token'] = $script:DashToken
+    }
     foreach ($k in $Headers.Keys) {
         $req.Headers[$k] = [string]$Headers[$k]
     }
@@ -163,6 +169,8 @@ exit 0
 '@
     [System.IO.File]::WriteAllText((Join-Path (Join-Path $tmpRoot 'setup') 'Register-PeerKey.ps1'), $registerStub, $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path (Join-Path $tmpRoot 'dashboard') 'index.html'), '<!doctype html><html><body>stub</body></html>', $utf8NoBom)
+    # server.ps1 imports <root>/lib/Capability.psm1 at startup (spec 1.2), so the temp root needs a copy of lib/.
+    Copy-Item -LiteralPath (Join-Path $script:RepoBridgeRoot 'lib') -Destination (Join-Path $tmpRoot 'lib') -Recurse -Force
 
     $testPort = Get-FreeTcpPort -Preferred 18766
     $baseUrl = "http://127.0.0.1:$testPort"
@@ -199,6 +207,7 @@ exit 0
     if (-not $ready) {
         throw "Test server did not become ready on $baseUrl within timeout"
     }
+    $script:DashToken = ([System.IO.File]::ReadAllText((Join-Path (Join-Path $tmpRoot 'dashboard') 'token.txt'), $utf8NoBom)).Trim()
 
     # Test (a): GET /api/health
     Invoke-TestCase -Name 'GET /api/health returns 200 ok=true' -Body {
@@ -207,6 +216,7 @@ exit 0
         $obj = $res.Text | ConvertFrom-Json
         Assert-True ([bool]$obj.ok) 'Expected ok=true'
         Assert-Equal $obj.port $testPort 'Expected matching port'
+        Assert-Equal $obj.service 'meshdeck-dashboard' 'Expected renamed service'
     }
 
     # Test (b): GET /api/status returns pendingHosts array and omits linuxEnrollCmd

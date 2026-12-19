@@ -4,7 +4,6 @@ $ErrorActionPreference = "Stop"
 $Port = 8766
 $HealthUrl = "http://127.0.0.1:$Port/api/health"
 $ServerScript = Join-Path $PSScriptRoot "server.ps1"
-$TokenFile = Join-Path $PSScriptRoot "token.txt"
 
 function Test-DashboardHealth {
     try {
@@ -34,12 +33,8 @@ if (-not (Test-DashboardHealth)) {
     }
 }
 
+# Spec 4.3 (m-4): open the plain loopback URL. The UI fetches the token from /api/status on loopback,
+# so no ?token= is put in the address bar, history or logs.
 $url = "http://127.0.0.1:$Port/"
-if (Test-Path -LiteralPath $TokenFile -PathType Leaf) {
-    $tok = ([System.IO.File]::ReadAllText($TokenFile, [System.Text.Encoding]::UTF8)).Trim()
-    if (-not [string]::IsNullOrWhiteSpace($tok)) {
-        $url = "http://127.0.0.1:$Port/?token=" + [System.Uri]::EscapeDataString($tok)
-    }
-}
 
 Start-Process -FilePath $url | Out-Null

@@ -21,8 +21,8 @@ $PendingHostsFile = Join-Path $StateDir "pending-hosts.json"
 $RustDeskPasswordsFile = Join-Path $StateDir "rustdesk-passwords.json"
 $TokenFile = Join-Path $DashboardDir "token.txt"
 $IndexFile = Join-Path $DashboardDir "index.html"
-$LegacyOldPcPubFile = Join-Path $StateDir "old-pc.pub"
-$NewPcPubFile = Join-Path (Join-Path $env:USERPROFILE ".ssh") "id_ed25519_bridge.pub"
+$MsgTokensFile = Join-Path $StateDir "msg-tokens.json"
+$HubPubKeyFile = Join-Path (Join-Path $env:USERPROFILE ".ssh") "id_ed25519_bridge.pub"
 $OutgoingDir = Join-Path $StateDir "dist"
 $SetupZipFile = Join-Path $OutgoingDir "bridge-setup.zip"
 $RegisterScriptPath = Join-Path (Join-Path $BridgeRoot "setup") "Register-PeerKey.ps1"
@@ -42,6 +42,12 @@ foreach ($d in @($DashboardDir, $StateDir, $KeysDir, $RunsDir, $ConfigDir, $Outg
         New-Item -ItemType Directory -Path $d -Force | Out-Null
     }
 }
+
+# Spec 1.2: hub / self resolution comes from lib/Capability.psm1 (WP0). Always pass this root's config.
+if (-not (Test-Path -LiteralPath $CapabilityModulePath -PathType Leaf)) {
+    throw "Capability.psm1 not found at $CapabilityModulePath (copy lib/ into the bridge root)"
+}
+Import-Module $CapabilityModulePath -Force -DisableNameChecking
 
 function Write-DashboardLog {
     param([string]$Message)
@@ -105,17 +111,36 @@ function Get-KeyFilePath {
         [Parameter(Mandatory = $true)][string]$HostId,
         [switch]$ForWrite
     )
-    $primary = Join-Path $KeysDir "$HostId.pub"
-    if ($ForWrite) {
-        return $primary
+    # Spec 2.5: peer keys live only in state/keys/<id>.pub (legacy files are moved by Move-LegacyKeyFiles).
+    return (Join-Path $KeysDir "$HostId.pub")
+}
+
+function Move-LegacyKeyFiles {
+    # MIGRATION(legacy-key-file): move the old single-file peer key state/old-pc.pub to state/keys/old-pc.pub. Remove once every hub has migrated.
+    $legacyName = "old-pc.pub"
+    $legacyPath = Join-Path $StateDir $legacyName
+    $destPath = Join-Path $KeysDir $legacyName
+    if (-not (Test-Path -LiteralPath $legacyPath -PathType Leaf)) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $KeysDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $KeysDir -Force | Out-Null
+        }
+        if (-not (Test-Path -LiteralPath $destPath -PathType Leaf)) {
+            Move-Item -LiteralPath $legacyPath -Destination $destPath -Force
+            Write-DashboardLog "Migrated legacy key file $legacyPath -> $destPath"
+            return
+        }
+        $legacyText = ([System.IO.File]::ReadAllText($legacyPath, $Utf8NoBom)).Trim()
+        $destText = ([System.IO.File]::ReadAllText($destPath, $Utf8NoBom)).Trim()
+        if ([string]::Equals($legacyText, $destText, [System.StringComparison]::Ordinal)) {
+            Remove-Item -LiteralPath $legacyPath -Force
+            Write-DashboardLog "Removed legacy key file $legacyPath (same content as $destPath)"
+        } else {
+            Write-DashboardLog "WARN: legacy key file $legacyPath differs from $destPath; kept both. Check and remove the legacy file manually."
+        }
+    } catch {
+        Write-DashboardLog "WARN: Move-LegacyKeyFiles failed: $($_.Exception.Message)"
     }
-    if (Test-Path -LiteralPath $primary -PathType Leaf) {
-        return $primary
-    }
-    if ($HostId -eq "old-pc" -and (Test-Path -LiteralPath $LegacyOldPcPubFile -PathType Leaf)) {
-        return $LegacyOldPcPubFile
-    }
-    return $primary
 }
 
 function Save-PeerPublicKey {
@@ -128,19 +153,13 @@ function Save-PeerPublicKey {
     }
     $destPath = Get-KeyFilePath -HostId $HostId -ForWrite
     [System.IO.File]::WriteAllText($destPath, $PublicKey + "`r`n", $Utf8NoBom)
-    if ($HostId -eq "old-pc") {
-        [System.IO.File]::WriteAllText($LegacyOldPcPubFile, $PublicKey + "`r`n", $Utf8NoBom)
-    }
     return $destPath
 }
 
 function Get-RegisterCommand {
     param(
-        [string]$KeyPath = ""
+        [Parameter(Mandatory = $true)][string]$KeyPath
     )
-    if ([string]::IsNullOrWhiteSpace($KeyPath)) {
-        $KeyPath = $LegacyOldPcPubFile
-    }
     return "powershell -NoProfile -ExecutionPolicy Bypass -File $RegisterScriptPath -PeerPubKeyPath $KeyPath"
 }
 
@@ -191,6 +210,86 @@ function Read-HostsConfig {
     } catch {
         Write-DashboardLog "Failed to parse hosts.json: $($_.Exception.Message)"
         return $null
+    }
+}
+
+function Get-ServerHubHost {
+    # Spec 1.2: always resolve against this server's own hosts.json (never the module root's).
+    param($Config = $null, [switch]$UseConfig)
+    $cfg = if ($UseConfig) { $Config } else { Read-HostsConfig }
+    if ($null -eq $cfg) {
+        # H9: missing / invalid hosts.json -> Status none (an empty config keeps Get-HubHost from reading another root).
+        $cfg = [PSCustomObject]@{ hosts = [PSCustomObject]@{} }
+    }
+    return (Get-HubHost -Config $cfg)
+}
+
+function Get-ServerSelfHostId {
+    param($Config = $null)
+    try {
+        $cfg = $Config
+        if ($null -eq $cfg) { $cfg = Read-HostsConfig }
+        if ($null -eq $cfg) { $cfg = [PSCustomObject]@{ hosts = [PSCustomObject]@{} } }
+        return [string](Resolve-SelfHostId -BridgeRoot $BridgeRoot -Config $cfg)
+    } catch {
+        return ""
+    }
+}
+
+function Test-ServerIsSelfHost {
+    param([string]$HostId, [string]$Hostname, [string]$SelfHostId = "")
+    $entry = [PSCustomObject]@{ Name = $HostId; Hostname = $Hostname }
+    return [bool](Test-IsSelfHost -HostEntry $entry -SelfHostId $SelfHostId)
+}
+
+$script:HubFingerprintCache = @{ Stamp = ""; Value = "" }
+
+function Get-HubKeyFingerprint {
+    # OpenSSH-style "SHA256:..." of the hub key, via `ssh-keygen -l -E sha256 -f`. Cached per file timestamp. '' when unavailable.
+    if (-not (Test-Path -LiteralPath $HubPubKeyFile -PathType Leaf)) { return "" }
+    try {
+        $fi = Get-Item -LiteralPath $HubPubKeyFile -ErrorAction Stop
+        $stamp = "$($fi.LastWriteTimeUtc.Ticks)/$($fi.Length)"
+        if ($script:HubFingerprintCache.Stamp -eq $stamp) { return $script:HubFingerprintCache.Value }
+        $value = ""
+        $kg = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+        if ($null -ne $kg -and -not [string]::IsNullOrWhiteSpace($kg.Source)) {
+            $res = Invoke-ExternalSync -FilePath $kg.Source -Arguments "-l -E sha256 -f `"$HubPubKeyFile`"" -TimeoutMs 5000
+            if ($res.ExitCode -eq 0 -and $res.Stdout -match '(SHA256:[A-Za-z0-9+/=]+)') {
+                $value = $Matches[1]
+            }
+        }
+        $script:HubFingerprintCache = @{ Stamp = $stamp; Value = $value }
+        return $value
+    } catch {
+        return ""
+    }
+}
+
+function Remove-HostMessageToken {
+    # Spec 1.5: drop the removed host's message token (state/msg-tokens.json, format of messaging.md 5.6) when the file exists.
+    param([Parameter(Mandatory = $true)][string]$HostId)
+    if (-not (Test-Path -LiteralPath $MsgTokensFile -PathType Leaf)) { return $false }
+    $tmpPath = ""
+    try {
+        $raw = [System.IO.File]::ReadAllText($MsgTokensFile, $Utf8NoBom)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+        $parsed = $raw | ConvertFrom-Json
+        $hostsObj = Get-PropVal -Obj $parsed -Name "hosts" -Default $null
+        if ($null -eq $hostsObj -or $null -eq $hostsObj.PSObject.Properties[$HostId]) { return $false }
+        $hostsObj.PSObject.Properties.Remove($HostId)
+        $json = ConvertTo-Json -InputObject $parsed -Depth 12
+        $tmpPath = Join-Path $StateDir (".msg-tokens-" + [guid]::NewGuid().ToString("N") + ".tmp")
+        [System.IO.File]::WriteAllText($tmpPath, $json + "`r`n", $Utf8NoBom)
+        # [NullString]::Value: a plain $null would be passed to .NET as "" and fail (no backup file wanted).
+        [System.IO.File]::Replace($tmpPath, $MsgTokensFile, [NullString]::Value)
+        return $true
+    } catch {
+        Write-DashboardLog "WARN: failed to remove message token for '$HostId': $($_.Exception.Message)"
+        if (-not [string]::IsNullOrEmpty($tmpPath) -and (Test-Path -LiteralPath $tmpPath -PathType Leaf)) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+        return $false
     }
 }
 
@@ -283,7 +382,7 @@ function Get-SuggestedHostId {
     if ($s.Length -gt 32) {
         $s = $s.Substring(0, 32).Trim('-')
     }
-    if ($s.Length -lt 2 -or $s -eq "new-pc") {
+    if ($s.Length -lt 2) {
         return "$plat-pc"
     }
     return $s
@@ -407,8 +506,8 @@ function Test-SetupZipStale {
             }
         }
     }
-    if (Test-Path -LiteralPath $NewPcPubFile -PathType Leaf) {
-        if ((Get-Item -LiteralPath $NewPcPubFile).LastWriteTimeUtc -gt $zipTime) {
+    if (Test-Path -LiteralPath $HubPubKeyFile -PathType Leaf) {
+        if ((Get-Item -LiteralPath $HubPubKeyFile).LastWriteTimeUtc -gt $zipTime) {
             return $true
         }
     }
@@ -416,14 +515,14 @@ function Test-SetupZipStale {
 }
 
 function Get-NetworkInfo {
+    param($HubResult = $null)
     $lanIp = "127.0.0.1"
     $tsHost = if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) { $env:COMPUTERNAME.ToLowerInvariant() } else { "localhost" }
-    $cfg = Read-HostsConfig
-    $hostsObj = Get-PropVal -Obj $cfg -Name "hosts" -Default $null
-    $hub = Get-PropVal -Obj $hostsObj -Name "new-pc" -Default $null
+    if ($null -eq $HubResult) { $HubResult = Get-ServerHubHost }
+    $hub = $HubResult.Hub
     if ($null -ne $hub) {
-        $lanVal = [string](Get-PropVal -Obj $hub -Name "lan" -Default "")
-        $tsVal = [string](Get-PropVal -Obj $hub -Name "tailscale" -Default "")
+        $lanVal = [string]$hub.LanIp
+        $tsVal = [string]$hub.TailscaleHost
         if (-not [string]::IsNullOrWhiteSpace($lanVal)) { $lanIp = $lanVal.Trim() }
         if (-not [string]::IsNullOrWhiteSpace($tsVal)) { $tsHost = $tsVal.Trim() }
     }
@@ -488,19 +587,211 @@ function Test-TokenEqual {
 }
 
 function Test-Authorized {
+    # Spec 4.2-3/4: management token only via header. No implicit loopback auth, no ?token= query.
     param(
-        [System.Net.IPAddress]$RemoteIp,
-        [hashtable]$Headers,
-        [hashtable]$Query
+        [hashtable]$Headers
     )
-    if (Test-IsLocalhost $RemoteIp) { return $true }
     $candidate = ""
-    if ($null -ne $Headers -and $Headers.ContainsKey("x-bridge-token")) {
+    if ($null -ne $Headers -and $Headers.ContainsKey("x-meshdeck-token")) {
+        $candidate = [string]$Headers["x-meshdeck-token"]
+    } elseif ($null -ne $Headers -and $Headers.ContainsKey("x-bridge-token")) {
+        # MIGRATION(legacy-token-header): accept the old X-Bridge-Token header until every client sends X-MeshDeck-Token.
         $candidate = [string]$Headers["x-bridge-token"]
-    } elseif ($null -ne $Query -and $Query.ContainsKey("token")) {
-        $candidate = [string]$Query["token"]
     }
     return (Test-TokenEqual -Candidate $candidate.Trim() -Expected $Token)
+}
+
+function Get-TailscaleSelfDnsName {
+    # Spec 4.1-3 (m-3): this machine's MagicDNS name (Self.DNSName without the trailing dot). '' when unavailable.
+    try {
+        $tsCmd = Get-Command tailscale -ErrorAction SilentlyContinue
+        if ($null -eq $tsCmd -or [string]::IsNullOrWhiteSpace($tsCmd.Source)) { return "" }
+        $res = Invoke-ExternalSync -FilePath $tsCmd.Source -Arguments "status --json" -TimeoutMs 5000
+        if ($res.ExitCode -ne 0) { return "" }
+        $jsonText = [string]$res.Stdout
+        if ([string]::IsNullOrWhiteSpace($jsonText)) { return "" }
+        $obj = $jsonText | ConvertFrom-Json
+        $self = Get-PropVal -Obj $obj -Name "Self" -Default $null
+        $dns = [string](Get-PropVal -Obj $self -Name "DNSName" -Default "")
+        return $dns.Trim().TrimEnd('.').ToLowerInvariant()
+    } catch {
+        return ""
+    }
+}
+
+$script:InterfaceAddrCache = @()
+$script:InterfaceAddrCacheAt = [DateTime]::MinValue
+
+function Get-LocalInterfaceHostNames {
+    # Spec 4.1-4: addresses of this machine's active interfaces (IPv6 in [addr] form). Cached for 60 s.
+    $now = [DateTime]::UtcNow
+    if (($now - $script:InterfaceAddrCacheAt).TotalSeconds -lt 60) {
+        return $script:InterfaceAddrCache
+    }
+    $names = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+            foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
+                $addr = $ua.Address
+                if ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                    $names.Add($addr.ToString().ToLowerInvariant())
+                } elseif ($addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+                    $s = $addr.ToString()
+                    $pct = $s.IndexOf('%')
+                    if ($pct -ge 0) { $s = $s.Substring(0, $pct) }
+                    $names.Add("[" + $s.ToLowerInvariant() + "]")
+                }
+            }
+        }
+    } catch { }
+    $script:InterfaceAddrCache = $names.ToArray()
+    $script:InterfaceAddrCacheAt = $now
+    return $script:InterfaceAddrCache
+}
+
+function ConvertTo-HostHeaderName {
+    # Normalizes a host name / IP literal to the form compared against the Host header name.
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return "" }
+    $v = $Value.Trim().ToLowerInvariant()
+    if ($v.StartsWith("[")) { return $v }
+    $ip = $null
+    if ($v.Contains(":") -and [System.Net.IPAddress]::TryParse($v, [ref]$ip)) {
+        return "[" + $v + "]"
+    }
+    return $v
+}
+
+function Get-AllowedHostNames {
+    # Spec 4.1: rebuilt per request so hosts.json edits apply immediately.
+    param($HubResult = $null)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @("127.0.0.1", "localhost", "[::1]")) { [void]$set.Add($n) }
+    if ($null -eq $HubResult) { $HubResult = Get-ServerHubHost }
+    $hub = $HubResult.Hub
+    if ($null -ne $hub) {
+        foreach ($n in @([string]$hub.LanIp, [string]$hub.TailscaleIp, [string]$hub.TailscaleHost)) {
+            $norm = ConvertTo-HostHeaderName $n
+            if (-not [string]::IsNullOrWhiteSpace($norm)) { [void]$set.Add($norm) }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($script:TailscaleDnsName)) {
+        [void]$set.Add($script:TailscaleDnsName)
+    }
+    foreach ($n in @(Get-LocalInterfaceHostNames)) { [void]$set.Add($n) }
+    if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) {
+        [void]$set.Add($env:COMPUTERNAME.ToLowerInvariant())
+    }
+    return $set
+}
+
+function Split-HostHeader {
+    # Returns @{ Ok; Name; Port } (Port = -1 when absent). Name is lower-case; IPv6 keeps brackets.
+    param([string]$HostHeader)
+    $h = $HostHeader.Trim()
+    $m = [regex]::Match($h, '^(\[[0-9A-Fa-f:.]+\])(?::(\d{1,5}))?$')
+    if (-not $m.Success) {
+        $m = [regex]::Match($h, '^([A-Za-z0-9._\-]+)(?::(\d{1,5}))?$')
+    }
+    if (-not $m.Success) { return @{ Ok = $false; Name = ""; Port = -1 } }
+    $p = -1
+    if ($m.Groups[2].Success) { $p = [int]$m.Groups[2].Value }
+    return @{ Ok = $true; Name = $m.Groups[1].Value.ToLowerInvariant(); Port = $p }
+}
+
+function Test-AllowedHostHeader {
+    param([string]$HostHeader, $HubResult = $null)
+    if ([string]::IsNullOrWhiteSpace($HostHeader)) { return $false }
+    $parts = Split-HostHeader $HostHeader
+    if (-not $parts.Ok) { return $false }
+    if ($parts.Port -ge 0) {
+        if ($parts.Port -ne $Port) { return $false }
+    } elseif ($Port -ne 80) {
+        return $false
+    }
+    $allowed = Get-AllowedHostNames -HubResult $HubResult
+    return $allowed.Contains($parts.Name)
+}
+
+function Test-TokenDisclosureAllowed {
+    # Spec 4.3: /api/status.token only when all four conditions hold.
+    param([System.Net.IPAddress]$RemoteIp, [hashtable]$Headers)
+    if (-not (Test-IsLocalhost $RemoteIp)) { return $false }
+    $hostHeader = if ($Headers.ContainsKey("host")) { ([string]$Headers["host"]).Trim() } else { "" }
+    $parts = Split-HostHeader $hostHeader
+    if (-not $parts.Ok) { return $false }
+    if (@("127.0.0.1", "localhost", "[::1]") -notcontains $parts.Name) { return $false }
+    if ($Headers.ContainsKey("origin")) {
+        $origin = ([string]$Headers["origin"]).Trim()
+        if (-not [string]::Equals($origin, "http://$hostHeader", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    if ($Headers.ContainsKey("sec-fetch-site")) {
+        $sfs = ([string]$Headers["sec-fetch-site"]).Trim()
+        if (-not [string]::Equals($sfs, "same-origin", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
+}
+
+# Spec 4.5: route table (method per known path). Paths not listed -> 404; listed path with another method -> 405.
+$script:RouteMethods = @{
+    "/api/health" = @("GET")
+    "/favicon.ico" = @("GET")
+    "/" = @("GET")
+    "/index.html" = @("GET")
+    "/api/status" = @("GET")
+    "/download/bridge-setup.zip" = @("GET")
+    "/download/hub.pub" = @("GET")
+    "/download/setup-windows.ps1" = @("GET")
+    "/download/setup-linux.sh" = @("GET")
+    "/api/enroll" = @("POST")
+    "/api/pending/approve" = @("POST")
+    "/api/pending/dismiss" = @("POST")
+    "/api/peer-key" = @("POST")
+    "/api/hosts/add" = @("POST")
+    "/api/hosts/remove" = @("POST")
+    "/api/refresh-quota" = @("POST")
+    "/api/hosts/probe" = @("POST")
+    "/api/hosts/wake" = @("POST")
+    "/api/hosts/ide" = @("POST")
+    "/api/hosts/gui" = @("POST")
+    "/api/hosts/rustdesk-password/setup" = @("POST")
+    "/api/hosts/rustdesk-password/reveal" = @("POST")
+    "/api/hosts/ssh" = @("POST")
+    "/api/runs/start" = @("POST")
+}
+
+function Get-RouteAllowedMethods {
+    # Returns the allowed methods for a known path, or $null for an unknown path.
+    param([string]$Path)
+    if ($script:RouteMethods.ContainsKey($Path)) { return $script:RouteMethods[$Path] }
+    if ($Path -match '^/api/runs/[^/]+$') { return @("GET") }
+    return $null
+}
+
+function Test-JsonContentType {
+    param([hashtable]$Headers)
+    if (-not $Headers.ContainsKey("content-type")) { return $false }
+    $ct = ([string]$Headers["content-type"]).Trim()
+    return $ct.StartsWith("application/json", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-OriginAllowed {
+    # Spec 4.2-1: Origin absent -> allowed (CLI). Present -> must equal http://<Host header>. "null" is rejected.
+    param([hashtable]$Headers)
+    if (-not $Headers.ContainsKey("origin")) { return $true }
+    $origin = ([string]$Headers["origin"]).Trim()
+    $hostHeader = if ($Headers.ContainsKey("host")) { ([string]$Headers["host"]).Trim() } else { "" }
+    if ([string]::IsNullOrWhiteSpace($hostHeader)) { return $false }
+    return [string]::Equals($origin, "http://$hostHeader", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function New-ErrorBody {
+    # Spec 4.6: {"ok":false,"error":"<code>","message":"<human text>"}
+    param([string]$Code, [string]$Message = "")
+    $o = [ordered]@{ ok = $false; error = $Code }
+    if (-not [string]::IsNullOrWhiteSpace($Message)) { $o["message"] = $Message }
+    return $o
 }
 
 function Test-TcpPortFast {
@@ -608,8 +899,17 @@ function Invoke-PowerShellSync {
         [Parameter(Mandatory = $true)][string]$Arguments,
         [int]$TimeoutMs = 15000
     )
+    return (Invoke-ExternalSync -FilePath "powershell.exe" -Arguments $Arguments -TimeoutMs $TimeoutMs)
+}
+
+function Invoke-ExternalSync {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$Arguments,
+        [int]$TimeoutMs = 15000
+    )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "powershell.exe"
+    $psi.FileName = $FilePath
     $psi.Arguments = $Arguments
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
@@ -657,11 +957,15 @@ function Get-ReasonPhrase {
         403 { return "Forbidden" }
         404 { return "Not Found" }
         405 { return "Method Not Allowed" }
+        409 { return "Conflict" }
         411 { return "Length Required" }
         413 { return "Payload Too Large" }
+        415 { return "Unsupported Media Type" }
+        421 { return "Misdirected Request" }
+        429 { return "Too Many Requests" }
         500 { return "Internal Server Error" }
         502 { return "Bad Gateway" }
-        default { return "OK" }
+        default { return "" }
     }
 }
 
@@ -832,13 +1136,16 @@ function Read-ExactBodyBytes {
 function Read-JsonRequestBody {
     param(
         [System.IO.Stream]$Stream,
-        [hashtable]$Headers
+        [hashtable]$Headers,
+        [long]$MaxBytes = 0
     )
+    # Spec 4.2-6: Content-Length is checked before the body is read.
+    $limit = if ($MaxBytes -gt 0) { $MaxBytes } else { $MaxJsonBodyBytes }
     $cl = [long]0
     if (-not $Headers.ContainsKey("content-length") -or -not [long]::TryParse($Headers["content-length"], [ref]$cl) -or $cl -lt 0) {
         return @{ ok = $false; status = 411; error = "content-length required"; body = $null }
     }
-    if ($cl -gt $MaxJsonBodyBytes) {
+    if ($cl -gt $limit) {
         return @{ ok = $false; status = 413; error = "payload too large"; body = $null }
     }
     $bodyBytes = Read-ExactBodyBytes -Stream $Stream -Length $cl
@@ -906,8 +1213,9 @@ function Build-SetupZip {
                 }
             }
         }
-        if ((Test-Path -LiteralPath $NewPcPubFile -PathType Leaf) -and $addedEntries.Add("new-pc.pub")) {
-            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $NewPcPubFile, "new-pc.pub")
+        # Spec 2.5: the hub public key is distributed as hub.pub.
+        if ((Test-Path -LiteralPath $HubPubKeyFile -PathType Leaf) -and $addedEntries.Add("hub.pub")) {
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $HubPubKeyFile, "hub.pub")
         }
     } catch {
         $zip.Dispose()
@@ -989,7 +1297,9 @@ function Get-HostsStatusList {
     $hostsObj = Get-PropVal -Obj $cfg -Name "hosts" -Default $null
     $list = New-Object System.Collections.Generic.List[object]
     if ($null -eq $hostsObj) { return @() }
-    $localComp = $env:COMPUTERNAME
+    $hubRes = Get-ServerHubHost -Config $cfg -UseConfig
+    $hubId = [string]$hubRes.HubId
+    $selfId = Get-ServerSelfHostId -Config $cfg
     $rdPwMap = Read-RustDeskPasswordMap
     foreach ($p in $hostsObj.PSObject.Properties) {
         $id = [string]$p.Name
@@ -999,12 +1309,9 @@ function Get-HostsStatusList {
         $platformRaw = [string](Get-PropVal -Obj $h -Name "platform" -Default "windows")
         if ([string]::IsNullOrWhiteSpace($platformRaw)) { $platformRaw = "windows" }
         $platform = $platformRaw.Trim().ToLowerInvariant()
-        $roleRaw = [string](Get-PropVal -Obj $h -Name "role" -Default "")
-        if ([string]::IsNullOrWhiteSpace($roleRaw)) {
-            $role = if ($id -eq "new-pc") { "hub" } else { "peer" }
-        } else {
-            $role = $roleRaw.Trim().ToLowerInvariant()
-        }
+        $roleRaw = ([string](Get-PropVal -Obj $h -Name "role" -Default "")).Trim().ToLowerInvariant()
+        $isHubEntry = (-not [string]::IsNullOrWhiteSpace($hubId)) -and [string]::Equals($id, $hubId, [System.StringComparison]::OrdinalIgnoreCase)
+        $role = if ($isHubEntry -or $roleRaw -eq "hub") { "hub" } else { "peer" }
         $lan = [string](Get-PropVal -Obj $h -Name "lan" -Default "")
         $ts = [string](Get-PropVal -Obj $h -Name "tailscale" -Default "")
         $mac = [string](Get-PropVal -Obj $h -Name "mac" -Default "")
@@ -1022,7 +1329,7 @@ function Get-HostsStatusList {
                 $engines += [string]$e
             }
         }
-        $isLocalHost = [string]::Equals($hostname, $localComp, [System.StringComparison]::OrdinalIgnoreCase)
+        $isLocalHost = Test-ServerIsSelfHost -HostId $id -Hostname $hostname -SelfHostId $selfId
         $reachable = $false
         if (-not [string]::IsNullOrWhiteSpace($lan)) {
             $reachable = Test-TcpPortFast -HostAddress $lan -TargetPort 22 -TimeoutMs 400
@@ -1034,15 +1341,15 @@ function Get-HostsStatusList {
         $pubKeyUploaded = Test-Path -LiteralPath $keyPath -PathType Leaf
         $pubKeyText = ""
         $regCmd = ""
-        if (-not $pubKeyUploaded -and $id -eq "new-pc" -and (Test-Path -LiteralPath $NewPcPubFile -PathType Leaf)) {
-            $keyPath = $NewPcPubFile
+        if (-not $pubKeyUploaded -and $isHubEntry -and (Test-Path -LiteralPath $HubPubKeyFile -PathType Leaf)) {
+            $keyPath = $HubPubKeyFile
             $pubKeyUploaded = $true
         }
         if ($pubKeyUploaded) {
             if ($Authorized) {
                 try { $pubKeyText = ([System.IO.File]::ReadAllText($keyPath, $Utf8NoBom)).Trim() } catch { }
             }
-            if ($role -ne "hub" -and $id -ne "new-pc") {
+            if ($role -ne "hub") {
                 $regCmd = Get-RegisterCommand -KeyPath $keyPath
             }
         }
@@ -1175,7 +1482,7 @@ function New-WindowsBootstrapScript {
     if (-not [string]::IsNullOrWhiteSpace($HostId) -and $HostId -match $HostIdPattern) {
         $safeHost = $HostId
     }
-    $displayLabel = if (-not [string]::IsNullOrEmpty($safeHost)) { $safeHost } elseif ($safeRole -eq "new") { "new-pc" } else { "old-pc" }
+    $displayLabel = if (-not [string]::IsNullOrEmpty($safeHost)) { $safeHost } elseif ($safeRole -eq "new") { "hub" } else { "this PC" }
     $lines = @(
         '$ErrorActionPreference = "Stop"',
         '',
@@ -1209,7 +1516,7 @@ function New-WindowsBootstrapScript {
         '',
         '$installScript = Join-Path $destRoot "setup\Install-Bridge.ps1"',
         '$registerScript = Join-Path $destRoot "setup\Register-PeerKey.ps1"',
-        '$newPubKey = Join-Path $destRoot "new-pc.pub"',
+        '$newPubKey = Join-Path $destRoot "hub.pub"',
         '',
         'if (-not (Test-Path -LiteralPath $installScript)) {',
         '    Write-Host "ERROR: Install-Bridge.ps1 not found at $installScript" -ForegroundColor Red',
@@ -1318,7 +1625,7 @@ function New-LinuxBootstrapScript {
         'DEST_ROOT="$HOME/PCsetup"',
         'INSTALL_SH="$DEST_ROOT/setup/install-bridge.sh"',
         'PC_SH="$DEST_ROOT/pc.sh"',
-        'HUB_PUBKEY="$DEST_ROOT/new-pc.pub"',
+        'HUB_PUBKEY="$DEST_ROOT/hub.pub"',
         '',
         'echo "==> Downloading bridge setup package from $ZIP_URL"',
         'if command -v curl >/dev/null 2>&1; then',
@@ -1368,10 +1675,19 @@ function New-LinuxBootstrapScript {
     return (($lines -join "`n").Replace("`r", ""))
 }
 
+Move-LegacyKeyFiles
+$script:TailscaleDnsName = Get-TailscaleSelfDnsName
+$initHub = Get-ServerHubHost
+switch ([string]$initHub.Status) {
+    "legacy" { Write-DashboardLog "WARN: $($initHub.Message)" }
+    "none" { Write-DashboardLog "WARN: $($initHub.Message)" }
+    "ambiguous" { Write-DashboardLog "WARN: $($initHub.Message)" }
+}
+
 $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, $Port)
 $listener.Start()
-$initNet = Get-NetworkInfo
-Write-DashboardLog "MeshDeck Dashboard listening on 0.0.0.0:$Port (LAN=$($initNet.LanUrl), TS=$($initNet.TailscaleUrl))"
+$initNet = Get-NetworkInfo -HubResult $initHub
+Write-DashboardLog "MeshDeck Dashboard listening on 0.0.0.0:$Port (LAN=$($initNet.LanUrl), TS=$($initNet.TailscaleUrl), hub=$($initHub.Status):$($initHub.HubId))"
 
 try {
     while ($true) {
@@ -1408,14 +1724,50 @@ try {
                 $queryStr = ""
             }
             $query = Parse-QueryString $queryStr
-            $net = Get-NetworkInfo
+            $hubRes = Get-ServerHubHost
+
+            # Spec 4.1: Host header allow-list (after the client IP check, before routing; /api/health included).
+            $hostHeader = if ($req.Headers.ContainsKey("host")) { ([string]$req.Headers["host"]).Trim() } else { "" }
+            if ([string]::IsNullOrWhiteSpace($hostHeader)) {
+                Write-DashboardLog "Rejected request without Host header from $remoteIpStr"
+                Send-JsonResponse -Stream $stream -StatusCode 400 -Data (New-ErrorBody -Code "host_required" -Message "Host ヘッダーがありません")
+                continue
+            }
+            if (-not (Test-AllowedHostHeader -HostHeader $hostHeader -HubResult $hubRes)) {
+                $hostLog = if ($hostHeader.Length -gt 64) { $hostHeader.Substring(0, 64) } else { $hostHeader }
+                Write-DashboardLog "Rejected Host '$hostLog' from $remoteIpStr"
+                Send-JsonResponse -Stream $stream -StatusCode 421 -Data (New-ErrorBody -Code "host_not_allowed" -Message "許可されていない Host ヘッダーです")
+                continue
+            }
+
+            # Spec 4.2-5: known path with another method -> 405. Unknown paths fall through to the 404 at the end.
+            $allowedMethods = Get-RouteAllowedMethods -Path $path
+            if ($null -ne $allowedMethods -and ($allowedMethods -notcontains $method)) {
+                Send-JsonResponse -Stream $stream -StatusCode 405 -Data (New-ErrorBody -Code "method_not_allowed" -Message "このパスでは $method は使えません")
+                continue
+            }
+
+            # Spec 4.2-1/2: state-changing routes (all POST routes of table 4.5) require a matching Origin and a JSON body.
+            if ($null -ne $allowedMethods -and $method -eq "POST") {
+                if (-not (Test-OriginAllowed -Headers $req.Headers)) {
+                    Write-DashboardLog "Rejected Origin '$([string]$req.Headers["origin"])' for $method $path from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 403 -Data (New-ErrorBody -Code "origin_mismatch" -Message "Origin がこのダッシュボードと一致しません")
+                    continue
+                }
+                if (-not (Test-JsonContentType -Headers $req.Headers)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 415 -Data (New-ErrorBody -Code "unsupported_media_type" -Message "Content-Type は application/json にしてください")
+                    continue
+                }
+            }
+
+            $net = Get-NetworkInfo -HubResult $hubRes
             $isLocal = Test-IsLocalhost $remoteIpObj
-            $authorized = Test-Authorized -RemoteIp $remoteIpObj -Headers $req.Headers -Query $query
+            $authorized = Test-Authorized -Headers $req.Headers
 
             if ($method -eq "GET" -and $path -eq "/api/health") {
                 Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
                     ok = $true
-                    service = "pc-bridge-dashboard"
+                    service = "meshdeck-dashboard"
                     title = "MeshDeck Dashboard"
                     port = $Port
                     lanUrl = $net.LanUrl
@@ -1435,16 +1787,7 @@ try {
             }
             elseif ($method -eq "GET" -and $path -eq "/api/status") {
                 $hostsList = @(Get-HostsStatusList -Authorized $authorized)
-                $newPub = ""
-                if (Test-Path -LiteralPath $NewPcPubFile -PathType Leaf) {
-                    try { $newPub = ([System.IO.File]::ReadAllText($NewPcPubFile, $Utf8NoBom)).Trim() } catch { }
-                }
-                $oldKeyPath = Get-KeyFilePath -HostId "old-pc"
-                $oldPubUploaded = Test-Path -LiteralPath $oldKeyPath -PathType Leaf
-                $oldPub = ""
-                if ($oldPubUploaded -and $authorized) {
-                    try { $oldPub = ([System.IO.File]::ReadAllText($oldKeyPath, $Utf8NoBom)).Trim() } catch { }
-                }
+                $hubFingerprint = Get-HubKeyFingerprint
                 $zipExists = Test-Path -LiteralPath $SetupZipFile -PathType Leaf
                 $zipSize = [long]0
                 $zipSha = ""
@@ -1459,7 +1802,7 @@ try {
                 $capsArr = $null
                 if ($null -ne $caps) { $capsArr = @($caps) }
                 $runs = @(Get-RecentRunsList -Limit 20)
-                $regCmd = if ($oldPubUploaded) { Get-RegisterCommand -KeyPath $oldKeyPath } else { "" }
+                $tokenOut = if (Test-TokenDisclosureAllowed -RemoteIp $remoteIpObj -Headers $req.Headers) { $Token } else { "" }
 
                 $payload = [ordered]@{
                     ok = $true
@@ -1471,18 +1814,19 @@ try {
                     linuxSetupCmd = $net.LinuxSetupCmd
                     isLocal = $isLocal
                     authorized = $authorized
-                    token = if ($isLocal) { $Token } else { "" }
+                    token = $tokenOut
+                    hub = [ordered]@{
+                        status = [string]$hubRes.Status
+                        id = [string]$hubRes.HubId
+                        fingerprint = $hubFingerprint
+                    }
                     hosts = @($hostsList)
                     pendingHosts = @(Get-PendingHostsForResponse -Authorized $authorized)
-                    newPcPubKey = $newPub
-                    oldPcPubKeyUploaded = $oldPubUploaded
-                    oldPcPubKey = $oldPub
                     setupZipExists = $zipExists
                     setupZipSize = $zipSize
                     setupZipSha256 = $zipSha
                     capabilities = $capsArr
                     runs = @($runs)
-                    registerCommand = $regCmd
                 }
                 Send-JsonResponse -Stream $stream -StatusCode 200 -Data $payload
             }
@@ -1497,15 +1841,16 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 404 -Data ([ordered]@{ ok = $false; error = "bridge-setup.zip not found" })
                 }
             }
-            elseif ($method -eq "GET" -and $path -eq "/download/new-pc.pub") {
-                if (Test-Path -LiteralPath $NewPcPubFile -PathType Leaf) {
-                    Write-DashboardLog "Serving new-pc.pub to $remoteIpStr"
-                    Send-FileResponse -Stream $stream -FilePath $NewPcPubFile -ContentType "text/plain; charset=utf-8" -DownloadName "new-pc.pub"
+            elseif ($method -eq "GET" -and $path -eq "/download/hub.pub") {
+                # Spec 2.5 / 4.5 #25: public key, no auth (used for fingerprint checks).
+                if (Test-Path -LiteralPath $HubPubKeyFile -PathType Leaf) {
+                    Write-DashboardLog "Serving hub.pub to $remoteIpStr"
+                    Send-FileResponse -Stream $stream -FilePath $HubPubKeyFile -ContentType "text/plain; charset=utf-8" -DownloadName "hub.pub"
                 } else {
-                    Send-JsonResponse -Stream $stream -StatusCode 404 -Data ([ordered]@{ ok = $false; error = "new-pc.pub not found" })
+                    Send-JsonResponse -Stream $stream -StatusCode 404 -Data (New-ErrorBody -Code "not_found" -Message "ハブの公開鍵（~/.ssh/id_ed25519_bridge.pub）が見つかりません")
                 }
             }
-            elseif ($method -eq "GET" -and ($path -eq "/download/setup-old-pc.ps1" -or $path -eq "/download/setup-windows.ps1")) {
+            elseif ($method -eq "GET" -and $path -eq "/download/setup-windows.ps1") {
                 $serverUrl = Get-SanitizedServerUrl -Headers $req.Headers -FallbackHostPort "$($net.LanIp):$Port"
                 $qRole = "old"
                 if ($query.ContainsKey("role")) {
@@ -1619,7 +1964,7 @@ try {
                     ok = $true
                     pendingId = $pendingId
                     suggestedId = $suggestedId
-                    message = "Enrollment received. Approve it in MeshDeck Dashboard."
+                    message = "登録を受け付けました。MeshDeck ダッシュボードで承認してください。"
                 })
             }
             elseif ($method -eq "POST" -and $path -eq "/api/pending/approve") {
@@ -1668,8 +2013,8 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid id (must match ^[a-z0-9][a-z0-9-]{1,31}$)" })
                     continue
                 }
-                if ($finalId -eq "new-pc") {
-                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "cannot overwrite hub id 'new-pc'" })
+                if (-not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId) -and [string]::Equals($finalId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "id_is_hub" -Message "ハブの ID '$finalId' には承認できません。別の ID を指定してください")
                     continue
                 }
 
@@ -1733,23 +2078,30 @@ try {
                 }
 
                 $hostsMap = Read-HostsMapOrdered
-                $existingRole = "peer"
                 if ($hostsMap.Contains($finalId)) {
-                    $er = [string](Get-PropVal -Obj $hostsMap[$finalId] -Name "role" -Default "")
-                    if (-not [string]::IsNullOrWhiteSpace($er)) { $existingRole = $er.Trim().ToLowerInvariant() }
-                }
-
-                $entry = [ordered]@{
-                    hostname = $hostname
-                    user = $user
-                    platform = $platform
-                    role = $existingRole
-                    lan = $lan
-                    tailscale = $tailscale
-                    mac = $mac
-                    os = $osLabel
-                    antigravityRemoteSsh = ($platform -eq "linux")
-                    engines = @("agy", "claude", "cursor")
+                    # Spec 1.5: merge into the existing entry; role and keys not handled here (bridgePath, aliases, ...) stay.
+                    # Empty values from the enrollment do not erase existing ones unless the request names the key explicitly.
+                    $entry = $hostsMap[$finalId]
+                    $mergeVals = [ordered]@{ hostname = $hostname; user = $user; platform = $platform; lan = $lan; tailscale = $tailscale; mac = $mac; os = $osLabel }
+                    foreach ($mk in @($mergeVals.Keys)) {
+                        $mv = [string]$mergeVals[$mk]
+                        if (-not [string]::IsNullOrWhiteSpace($mv) -or (& $hasBodyProp $body $mk)) {
+                            $entry[$mk] = $mv
+                        }
+                    }
+                } else {
+                    $entry = [ordered]@{
+                        hostname = $hostname
+                        user = $user
+                        platform = $platform
+                        role = "peer"
+                        lan = $lan
+                        tailscale = $tailscale
+                        mac = $mac
+                        os = $osLabel
+                        antigravityRemoteSsh = ($platform -eq "linux")
+                        engines = @("agy", "claude", "cursor")
+                    }
                 }
                 $hostsMap[$finalId] = $entry
                 Save-HostsMapOrdered -HostsMap $hostsMap
@@ -1835,18 +2187,11 @@ try {
                     continue
                 }
                 $body = $parsedReq.body
-                $hostIdRaw = ([string](Get-PropVal -Obj $body -Name "hostId" -Default "")).Trim().ToLowerInvariant()
-                $roleRaw = ([string](Get-PropVal -Obj $body -Name "role" -Default "")).Trim().ToLowerInvariant()
-                $hostId = $hostIdRaw
+                # Spec 2.1: hostId is required; the legacy role (new/old) is ignored.
+                $hostId = ([string](Get-PropVal -Obj $body -Name "hostId" -Default "")).Trim().ToLowerInvariant()
                 if ([string]::IsNullOrWhiteSpace($hostId)) {
-                    if ($roleRaw -eq "old" -or [string]::IsNullOrWhiteSpace($roleRaw)) {
-                        $hostId = "old-pc"
-                    } elseif ($roleRaw -eq "new") {
-                        $hostId = "new-pc"
-                    } else {
-                        Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid hostId or role" })
-                        continue
-                    }
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data (New-ErrorBody -Code "host_id_required" -Message "hostId を指定してください")
+                    continue
                 }
                 if ($hostId -notmatch $HostIdPattern) {
                     Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid hostId format" })
@@ -1880,6 +2225,13 @@ try {
                     continue
                 }
                 $body = $parsedReq.body
+                $hasBodyProp = {
+                    param($Obj, [string]$PropName)
+                    if ($null -eq $Obj) { return $false }
+                    if ($Obj -is [System.Collections.IDictionary]) { return $Obj.Contains($PropName) -and $null -ne $Obj[$PropName] }
+                    $p = $Obj.PSObject.Properties[$PropName]
+                    return ($null -ne $p -and $null -ne $p.Value)
+                }
                 $newId = ([string](Get-PropVal -Obj $body -Name "id" -Default "")).Trim().ToLowerInvariant()
                 if ($newId -notmatch $NewHostIdPattern) {
                     Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid id (must match ^[a-z0-9][a-z0-9-]{1,31}$)" })
@@ -1909,13 +2261,26 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid tailscale hostname" })
                     continue
                 }
+
+                # Spec 1.5: role may be given explicitly (hub|peer). "hub" only when no hub is configured
+                # (or when re-stating the current hub, e.g. adding role:"hub" to the legacy hub row).
+                $roleReq = ""
+                if (& $hasBodyProp $body "role") {
+                    $roleReq = ([string](Get-PropVal -Obj $body -Name "role" -Default "")).Trim().ToLowerInvariant()
+                    if ($roleReq -ne "hub" -and $roleReq -ne "peer") {
+                        Send-JsonResponse -Stream $stream -StatusCode 400 -Data (New-ErrorBody -Code "invalid_role" -Message "role は hub か peer を指定してください")
+                        continue
+                    }
+                    $isCurrentHub = (-not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId)) -and [string]::Equals($newId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)
+                    if ($roleReq -eq "hub" -and [string]$hubRes.Status -ne "none" -and -not $isCurrentHub) {
+                        Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "hub_already_exists" -Message "ハブは既に設定されています（$([string]$hubRes.HubId)）")
+                        continue
+                    }
+                }
+
                 $hostname = ([string](Get-PropVal -Obj $body -Name "hostname" -Default "")).Trim()
-                if ([string]::IsNullOrWhiteSpace($hostname)) { $hostname = $newId }
                 $mac = ([string](Get-PropVal -Obj $body -Name "mac" -Default "")).Trim()
                 $osLabel = ([string](Get-PropVal -Obj $body -Name "os" -Default "")).Trim()
-                if ([string]::IsNullOrWhiteSpace($osLabel)) {
-                    $osLabel = if ($platform -eq "linux") { "Linux" } else { "Windows" }
-                }
 
                 $enginesProp = Get-PropVal -Obj $body -Name "engines" -Default $null
                 $engines = @()
@@ -1925,16 +2290,7 @@ try {
                         if (-not [string]::IsNullOrWhiteSpace($es)) { $engines += $es }
                     }
                 }
-                if ($engines.Count -eq 0) {
-                    $engines = @("agy", "claude", "cursor")
-                }
-
                 $remoteSshProp = Get-PropVal -Obj $body -Name "antigravityRemoteSsh" -Default $null
-                if ($null -eq $remoteSshProp) {
-                    $remoteSsh = ($platform -eq "linux")
-                } else {
-                    $remoteSsh = [bool]$remoteSshProp
-                }
 
                 $pubKeyRaw = ([string](Get-PropVal -Obj $body -Name "publicKey" -Default "")).Trim()
                 $hasPubKey = (-not [string]::IsNullOrWhiteSpace($pubKeyRaw))
@@ -1946,25 +2302,38 @@ try {
                 }
 
                 $hostsMap = Read-HostsMapOrdered
-                $existingRole = "peer"
                 if ($hostsMap.Contains($newId)) {
-                    $er = [string](Get-PropVal -Obj $hostsMap[$newId] -Name "role" -Default "")
-                    if (-not [string]::IsNullOrWhiteSpace($er)) { $existingRole = $er.Trim().ToLowerInvariant() }
-                } elseif ($newId -eq "new-pc") {
-                    $existingRole = "hub"
-                }
-
-                $entry = [ordered]@{
-                    hostname = $hostname
-                    user = $user
-                    platform = $platform
-                    role = $existingRole
-                    lan = $lan
-                    tailscale = $tailscale
-                    mac = $mac
-                    os = $osLabel
-                    antigravityRemoteSsh = $remoteSsh
-                    engines = @($engines)
+                    # Spec 1.5 (M-1): update only the keys present in the request; role and other keys stay.
+                    $entry = $hostsMap[$newId]
+                    $entry["platform"] = $platform
+                    $entry["user"] = $user
+                    if (& $hasBodyProp $body "lan") { $entry["lan"] = $lan }
+                    if (& $hasBodyProp $body "tailscale") { $entry["tailscale"] = $tailscale }
+                    if (-not [string]::IsNullOrWhiteSpace($hostname)) { $entry["hostname"] = $hostname }
+                    if (& $hasBodyProp $body "mac") { $entry["mac"] = $mac }
+                    if (-not [string]::IsNullOrWhiteSpace($osLabel)) { $entry["os"] = $osLabel }
+                    if ($engines.Count -gt 0) { $entry["engines"] = @($engines) }
+                    if ($null -ne $remoteSshProp) { $entry["antigravityRemoteSsh"] = [bool]$remoteSshProp }
+                    if (-not [string]::IsNullOrWhiteSpace($roleReq)) { $entry["role"] = $roleReq }
+                } else {
+                    if ([string]::IsNullOrWhiteSpace($hostname)) { $hostname = $newId }
+                    if ([string]::IsNullOrWhiteSpace($osLabel)) {
+                        $osLabel = if ($platform -eq "linux") { "Linux" } else { "Windows" }
+                    }
+                    if ($engines.Count -eq 0) { $engines = @("agy", "claude", "cursor") }
+                    $remoteSsh = if ($null -eq $remoteSshProp) { ($platform -eq "linux") } else { [bool]$remoteSshProp }
+                    $entry = [ordered]@{
+                        hostname = $hostname
+                        user = $user
+                        platform = $platform
+                        role = if ([string]::IsNullOrWhiteSpace($roleReq)) { "peer" } else { $roleReq }
+                        lan = $lan
+                        tailscale = $tailscale
+                        mac = $mac
+                        os = $osLabel
+                        antigravityRemoteSsh = $remoteSsh
+                        engines = @($engines)
+                    }
                 }
                 $hostsMap[$newId] = $entry
                 Save-HostsMapOrdered -HostsMap $hostsMap
@@ -2008,8 +2377,9 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "id is required" })
                     continue
                 }
-                if ($targetId -eq "new-pc") {
-                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "cannot remove hub host" })
+                $isHubTarget = (-not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId)) -and [string]::Equals($targetId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)
+                if ($isHubTarget) {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "cannot_remove_hub" -Message "ハブ（$targetId）は削除できません")
                     continue
                 }
                 $hostsMap = Read-HostsMapOrdered
@@ -2019,13 +2389,27 @@ try {
                 }
                 $targetRole = ([string](Get-PropVal -Obj $hostsMap[$targetId] -Name "role" -Default "peer")).Trim().ToLowerInvariant()
                 if ($targetRole -eq "hub") {
-                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "cannot remove hub host" })
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "cannot_remove_hub" -Message "role が hub のホスト（$targetId）は削除できません")
                     continue
                 }
                 $hostsMap.Remove($targetId)
                 Save-HostsMapOrdered -HostsMap $hostsMap
+                # Spec 1.5 (B-2): also drop the stored peer key and its message token so the PC can enroll again.
+                $keyRemoved = $false
+                if ($targetId -match $HostIdPattern) {
+                    $keyFile = Get-KeyFilePath -HostId $targetId
+                    if (Test-Path -LiteralPath $keyFile -PathType Leaf) {
+                        try {
+                            Remove-Item -LiteralPath $keyFile -Force
+                            $keyRemoved = $true
+                        } catch {
+                            Write-DashboardLog "WARN: failed to remove key file ${keyFile}: $($_.Exception.Message)"
+                        }
+                    }
+                }
+                $msgTokenRemoved = Remove-HostMessageToken -HostId $targetId
                 $sshSynced = Invoke-SyncSshConfig
-                Write-DashboardLog "Removed host '$targetId' (sshSynced=$sshSynced) from $remoteIpStr"
+                Write-DashboardLog "Removed host '$targetId' (keyRemoved=$keyRemoved, msgTokenRemoved=$msgTokenRemoved, sshSynced=$sshSynced) from $remoteIpStr"
                 Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
                     ok = $true
                     removed = $targetId
@@ -2220,7 +2604,8 @@ try {
                 $hObj = $hostsMap[$targetId]
                 $targetRole = ([string](Get-PropVal -Obj $hObj -Name "role" -Default "peer")).Trim().ToLowerInvariant()
                 $targetHostname = ([string](Get-PropVal -Obj $hObj -Name "hostname" -Default "")).Trim()
-                $isTargetLocal = ($targetId -eq "new-pc") -or ($targetRole -eq "hub") -or [string]::Equals($targetHostname, $env:COMPUTERNAME, [System.StringComparison]::OrdinalIgnoreCase)
+                $isTargetHub = (-not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId)) -and [string]::Equals($targetId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)
+                $isTargetLocal = $isTargetHub -or ($targetRole -eq "hub") -or (Test-ServerIsSelfHost -HostId $targetId -Hostname $targetHostname -SelfHostId (Get-ServerSelfHostId))
                 if ($isTargetLocal) {
                     Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "cannot launch GUI connection to hub/local host" })
                     continue
@@ -2402,6 +2787,12 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
                     continue
                 }
+                # Spec 4.4: the password is only shown on the hub's own screen.
+                if (-not $isLocal) {
+                    Write-DashboardLog "Rejected non-local POST /api/hosts/rustdesk-password/reveal from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 403 -Data (New-ErrorBody -Code "local_only" -Message "RustDesk パスワードはハブ PC の画面でのみ表示できます")
+                    continue
+                }
                 $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers
                 if (-not $parsedReq.ok) {
                     Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data ([ordered]@{ ok = $false; error = $parsedReq.error })
@@ -2460,7 +2851,8 @@ try {
                 $hObj = $hostsMap[$targetId]
                 $targetRole = ([string](Get-PropVal -Obj $hObj -Name "role" -Default "peer")).Trim().ToLowerInvariant()
                 $targetHostname = ([string](Get-PropVal -Obj $hObj -Name "hostname" -Default "")).Trim()
-                $isTargetLocal = ($targetId -eq "new-pc") -or ($targetRole -eq "hub") -or [string]::Equals($targetHostname, $env:COMPUTERNAME, [System.StringComparison]::OrdinalIgnoreCase)
+                $isTargetHub = (-not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId)) -and [string]::Equals($targetId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)
+                $isTargetLocal = $isTargetHub -or ($targetRole -eq "hub") -or (Test-ServerIsSelfHost -HostId $targetId -Hostname $targetHostname -SelfHostId (Get-ServerSelfHostId))
                 if ($isTargetLocal) {
                     Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "cannot launch SSH terminal to hub/local host" })
                     continue
@@ -2522,8 +2914,8 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 500 -Data ([ordered]@{ ok = $false; error = "pc.ps1 not found" })
                     continue
                 }
-                $reqTmpPath = Join-Path ([System.IO.Path]::GetTempPath()) ("pc-bridge-run-req-" + [guid]::NewGuid().ToString("N") + ".json")
-                $runnerTmpPath = Join-Path ([System.IO.Path]::GetTempPath()) ("pc-bridge-run-" + [guid]::NewGuid().ToString("N") + ".ps1")
+                $reqTmpPath = Join-Path ([System.IO.Path]::GetTempPath()) ("meshdeck-run-req-" + [guid]::NewGuid().ToString("N") + ".json")
+                $runnerTmpPath = Join-Path ([System.IO.Path]::GetTempPath()) ("meshdeck-run-" + [guid]::NewGuid().ToString("N") + ".ps1")
                 $startRes = $null
                 try {
                     $runPayload = [ordered]@{
@@ -2643,7 +3035,7 @@ try {
                 })
             }
             else {
-                Send-JsonResponse -Stream $stream -StatusCode 404 -Data ([ordered]@{ ok = $false; error = "not found" })
+                Send-JsonResponse -Stream $stream -StatusCode 404 -Data (New-ErrorBody -Code "not_found" -Message "見つかりません")
             }
         } catch {
             Write-DashboardLog "Request error: $($_.Exception.Message)"
