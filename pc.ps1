@@ -79,6 +79,37 @@ function Split-RemoteSpec {
     }
 }
 
+function Set-StdinEncodingNoBom {
+    # M-2: .NET Framework builds a redirected child's stdin writer from [Console]::InputEncoding. With a UTF-8
+    # input console (chcp 65001) that encoding carries a BOM, which is then injected ahead of our raw bytes
+    # (breaks tar streams and prompts). Switch to UTF-8 without BOM before Process.Start; returns the
+    # previous encoding for Restore-StdinEncoding, or $null when nothing was changed.
+    try {
+        $prev = [Console]::InputEncoding
+        if ($null -ne $prev -and $prev.GetPreamble().Length -gt 0) {
+            [Console]::InputEncoding = (Get-Utf8NoBom)
+            return $prev
+        }
+    }
+    catch {}
+    return $null
+}
+
+function Restore-StdinEncoding {
+    param([object]$Previous)
+    if ($null -eq $Previous) { return }
+    try { [Console]::InputEncoding = [System.Text.Encoding]$Previous } catch {}
+}
+
+function Start-ProcessNoBom {
+    # Process.Start with the M-2 guard when stdin is redirected.
+    param([Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process)
+    $prevEnc = $null
+    if ($Process.StartInfo.RedirectStandardInput) { $prevEnc = Set-StdinEncodingNoBom }
+    try { [void]$Process.Start() }
+    finally { Restore-StdinEncoding -Previous $prevEnc }
+}
+
 function Write-ProcessStdinBytes {
     # Feeds raw bytes (UTF-8 without BOM for prompts) to a started process and closes its stdin.
     param(
@@ -110,6 +141,7 @@ function Invoke-SshScript {
         # so the prompt never travels on the 8191-char cmd.exe command line of the Windows OpenSSH server).
         [byte[]]$StdinBytes = $null
     )
+    Assert-SafeSshAlias -Alias $Alias
     $encCmd = ConvertTo-EncodedPsCommand -Script $Script -Shell 'powershell'
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'ssh.exe'
@@ -125,7 +157,7 @@ function Invoke-SshScript {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     try {
-        [void]$proc.Start()
+        Start-ProcessNoBom -Process $proc
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
         if ($null -ne $StdinBytes) { Write-ProcessStdinBytes -Process $proc -Bytes $StdinBytes }
@@ -228,6 +260,7 @@ function Invoke-SshBashScript {
         [int]$ConnectTimeout = 8,
         [int]$TimeoutMs = 120000
     )
+    Assert-SafeSshAlias -Alias $Alias
     $lfScript = $Script -replace "`r`n", "`n"
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($lfScript))
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -292,7 +325,7 @@ function Invoke-LocalScript {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     try {
-        [void]$proc.Start()
+        Start-ProcessNoBom -Process $proc
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
         if ($null -ne $StdinBytes) { Write-ProcessStdinBytes -Process $proc -Bytes $StdinBytes }
@@ -471,6 +504,7 @@ function Invoke-Sh {
     for ($i = $startIdx; $i -lt $ArgsList.Count; $i++) {
         $cmdParts += $ArgsList[$i]
     }
+    Assert-SafeSshAlias -Alias $resolved.Alias
     if ($cmdParts.Count -eq 0) {
         & ssh.exe $resolved.Alias
         exit $LASTEXITCODE
@@ -604,7 +638,8 @@ function Join-WinArgs {
 
 function Assert-SafeSshAlias {
     param([string]$Alias)
-    if ([string]::IsNullOrWhiteSpace($Alias) -or $Alias -notmatch '^[A-Za-z0-9._@][A-Za-z0-9._@-]*$') {
+    # m-7: \z (not $) so a trailing newline is rejected; called by every ssh.exe launch path.
+    if ([string]::IsNullOrWhiteSpace($Alias) -or $Alias -cnotmatch '^[A-Za-z0-9._@][A-Za-z0-9._@-]*\z') {
         throw "Unsafe SSH alias: '$Alias'"
     }
 }
@@ -661,6 +696,7 @@ $psi.UseShellExecute = $false
 if ('__MODE__' -eq 'extract') {
     $psi.Arguments = '-xf - -C ' + (Q $d)
     $psi.RedirectStandardInput = $true
+    try { [Console]::InputEncoding = New-Object Text.UTF8Encoding($false) } catch {}
     $p = [System.Diagnostics.Process]::Start($psi)
     $src = [Console]::OpenStandardInput()
     $src.CopyTo($p.StandardInput.BaseStream, 65536)
@@ -730,7 +766,9 @@ function Invoke-StreamPipe {
     $ppsi.UseShellExecute = $false
     $ppsi.RedirectStandardOutput = $true
 
-    $consumerProc = [System.Diagnostics.Process]::Start($cpsi)
+    $prevEnc = Set-StdinEncodingNoBom
+    try { $consumerProc = [System.Diagnostics.Process]::Start($cpsi) }
+    finally { Restore-StdinEncoding -Previous $prevEnc }
     $producerProc = $null
     $copyError = ''
     try {
@@ -845,6 +883,30 @@ function Move-RemoteItem {
     if ($res.ExitCode -ne 0) { throw "Remote rename failed: $($res.Stderr)" }
 }
 
+function Remove-RemoteItem {
+    # Best-effort recursive removal (used for the staging folder of single-file push).
+    param(
+        [Parameter(Mandatory = $true)][string]$Alias,
+        [Parameter(Mandatory = $true)][string]$Platform,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    $b = ConvertTo-Utf8Base64 -Value $Path
+    if ($Platform -eq 'linux') {
+        $res = Invoke-SshBashScript -Alias $Alias -Script "P=`$(printf '%s' '$b' | base64 -d; printf x); P=`${P%x}; rm -rf -- `"`$P`""
+    }
+    else {
+        $res = Invoke-SshScript -Alias $Alias -Script "`$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$b')); if(Test-Path -LiteralPath `$p){ Remove-Item -LiteralPath `$p -Recurse -Force }"
+    }
+    if ($res.ExitCode -ne 0) { throw "Remote cleanup failed: $($res.Stderr)" }
+}
+
+function New-TransferStagingName {
+    # Unique staging folder name created next to the destination (B-2): the archive is extracted there,
+    # so an existing file with the source's name in the destination folder is never overwritten.
+    param([string]$Kind = 'xfer')
+    return ('.pc-' + $Kind + '-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
+}
+
 function Get-RemoteStatsForPlatform {
     param(
         [Parameter(Mandatory = $true)][string]$Alias,
@@ -895,14 +957,19 @@ function Invoke-Push {
     $localDir = Split-Path -Parent $resolvedLocal
     $localLeaf = Split-Path -Leaf $resolvedLocal
     $parts = Split-RemotePathParts -Platform $platform -Path $remotePath
-    Initialize-RemoteDirectory -Alias $alias -Platform $platform -Path $parts.Parent
-    Invoke-TarTransfer -Direction 'push' -Alias $alias -Platform $platform -LocalDir $localDir -LocalLeaf $localLeaf -RemoteDir $parts.Parent
-
-    $verifyPath = Join-RemotePath -Platform $platform -Parent $parts.Parent -Leaf $localLeaf
-    if (-not [string]::Equals($localLeaf, $parts.Leaf, [System.StringComparison]::Ordinal)) {
-        Move-RemoteItem -Alias $alias -Platform $platform -Source $verifyPath -Destination $remotePath
-        $verifyPath = $remotePath
+    # B-2: extract into a unique staging folder inside the destination folder, then move the single file
+    # to the requested path. Files that share the source's name in the destination folder stay untouched.
+    $stageDir = Join-RemotePath -Platform $platform -Parent $parts.Parent -Leaf (New-TransferStagingName -Kind 'push')
+    Initialize-RemoteDirectory -Alias $alias -Platform $platform -Path $stageDir
+    try {
+        Invoke-TarTransfer -Direction 'push' -Alias $alias -Platform $platform -LocalDir $localDir -LocalLeaf $localLeaf -RemoteDir $stageDir
+        $stagedFile = Join-RemotePath -Platform $platform -Parent $stageDir -Leaf $localLeaf
+        Move-RemoteItem -Alias $alias -Platform $platform -Source $stagedFile -Destination $remotePath
     }
+    finally {
+        try { Remove-RemoteItem -Alias $alias -Platform $platform -Path $stageDir } catch { [Console]::Error.WriteLine("WARNING: failed to remove remote staging folder ${stageDir}: $($_.Exception.Message)") }
+    }
+    $verifyPath = $remotePath
     $remoteStats = Get-RemoteStatsForPlatform -Alias $alias -Platform $platform -Path $verifyPath
     if ($null -eq $remoteStats) { throw "Failed to verify remote file hash." }
     if ($localStats.sha256 -eq $remoteStats.sha256) {
@@ -964,11 +1031,18 @@ function Invoke-Pull {
         $finalFile = Join-Path $extractDir (Split-Path -Leaf $localPath)
     }
 
-    Invoke-TarTransfer -Direction 'pull' -Alias $alias -Platform $platform -LocalDir $extractDir -RemoteDir $parts.Parent -RemoteLeaf $parts.Leaf
-
-    $extractedFile = Join-Path $extractDir $parts.Leaf
-    if (-not [string]::Equals($extractedFile, $finalFile, [System.StringComparison]::OrdinalIgnoreCase)) {
+    # B-2: extract into a unique staging folder next to the destination, then move the single file to the
+    # requested path. An existing local file that shares the remote file's name is never overwritten.
+    $stageDir = Join-Path $extractDir (New-TransferStagingName -Kind 'pull')
+    [void](New-Item -ItemType Directory -Path $stageDir -Force)
+    try {
+        Invoke-TarTransfer -Direction 'pull' -Alias $alias -Platform $platform -LocalDir $stageDir -RemoteDir $parts.Parent -RemoteLeaf $parts.Leaf
+        $extractedFile = Join-Path $stageDir $parts.Leaf
+        if (-not (Test-Path -LiteralPath $extractedFile)) { throw "Pulled file not found in staging folder: $($parts.Leaf)" }
         Move-Item -LiteralPath $extractedFile -Destination $finalFile -Force
+    }
+    finally {
+        try { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction Stop } catch { [Console]::Error.WriteLine("WARNING: failed to remove staging folder ${stageDir}: $($_.Exception.Message)") }
     }
     $localStats = Get-LocalPathStats -LocalPath $finalFile
     if ($localStats.sha256 -eq $remoteStats.sha256) {
@@ -1105,6 +1179,7 @@ $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+try { [Console]::InputEncoding = $enc } catch {}
 $p = [System.Diagnostics.Process]::Start($psi)
 $ot = $p.StandardOutput.ReadToEndAsync()
 $et = $p.StandardError.ReadToEndAsync()
@@ -1244,7 +1319,8 @@ function Invoke-Agent {
             }
         }
         else {
-            $jobB64 = [Convert]::ToBase64String((Get-Utf8NoBom).GetBytes($requestJson))
+            # M-3: the job JSON (with the prompt) travels on stdin, never on the 8191-char cmd.exe command line.
+            $jobBytes = (Get-Utf8NoBom).GetBytes($requestJson)
             # Spec 6.1 (M-5): bridgePath -> %USERPROFILE%\meshdeck -> legacy roots; first one with runner\agent-runner.ps1.
             $rootPick = Get-PeerRootCandidatesScript -HostEntry $resolved.Config -Marker 'runner\agent-runner.ps1'
             $remoteQueueScript = @"
@@ -1254,11 +1330,17 @@ if (-not `$meshdeckRoot) { throw 'remote_runner_not_found: runner\agent-runner.p
 `$base = Join-Path `$meshdeckRoot 'runner'
 `$q = Join-Path `$base 'queue'
 if (-not (Test-Path -LiteralPath `$q)) { New-Item -ItemType Directory -Path `$q -Force | Out-Null }
-`$bytes = [Convert]::FromBase64String('$jobB64')
-[IO.File]::WriteAllBytes((Join-Path `$q '$runId.job.json'), `$bytes)
+`$ms = New-Object IO.MemoryStream
+[Console]::OpenStandardInput().CopyTo(`$ms)
+`$bytes = `$ms.ToArray()
+if (`$bytes.Length -ge 3 -and `$bytes[0] -eq 0xEF -and `$bytes[1] -eq 0xBB -and `$bytes[2] -eq 0xBF) { `$bytes = `$bytes[3..(`$bytes.Length - 1)] }
+if (`$bytes.Length -eq 0) { throw 'empty job on stdin' }
+`$tmp = Join-Path `$q '$runId.job.tmp'
+[IO.File]::WriteAllBytes(`$tmp, [byte[]]`$bytes)
+Move-Item -LiteralPath `$tmp -Destination (Join-Path `$q '$runId.job.json') -Force
 Write-Output 'QUEUED'
 "@
-            $qRes = Invoke-SshScript -Alias $resolved.Alias -Script $remoteQueueScript -TimeoutMs 30000
+            $qRes = Invoke-SshScript -Alias $resolved.Alias -Script $remoteQueueScript -TimeoutMs 30000 -StdinBytes $jobBytes
             if ($qRes.ExitCode -ne 0) {
                 throw "Failed to enqueue remote runner job: $($qRes.Stderr)"
             }
@@ -1355,6 +1437,8 @@ function Show-RunResult {
     if (-not [string]::IsNullOrWhiteSpace($err)) { [Console]::Error.WriteLine($err.TrimEnd()) }
 }
 
+$script:RunLostAfterDays = 7
+
 function Invoke-Runs {
     $runsRoot = Get-RunsRoot
     if (-not (Test-Path -LiteralPath $runsRoot)) {
@@ -1391,6 +1475,10 @@ function Invoke-Runs {
         $st = 'RUNNING'
         if (Test-Path -LiteralPath $exitPath) {
             $st = 'EXIT:' + (Read-Utf8File -Path $exitPath).Trim()
+        }
+        elseif (((Get-Date) - $d.LastWriteTime).TotalDays -gt $script:RunLostAfterDays) {
+            # m-4: the runner prunes runner\done after 7 days; a run with no result after that is lost.
+            $st = 'LOST'
         }
         Write-Output ("{0,-21} {1,-10} {2,-8} {3,-10} {4}" -f $d.Name, $h, $e, $st, $p)
     }
@@ -1432,7 +1520,8 @@ function Invoke-Wait {
         }
         Start-Sleep -Seconds 2
     }
-    Write-Error "Timed out waiting for runId=$runId after ${timeoutSec}s"
+    # m-1: Write-Error would throw under $ErrorActionPreference='Stop' and turn this into exit 1.
+    [Console]::Error.WriteLine("Timed out waiting for runId=$runId after ${timeoutSec}s")
     exit 124
 }
 
@@ -1655,12 +1744,22 @@ function Read-RustDeskPasswordStore {
                     $val = $prop.Value
                     if ($null -eq $val) { continue }
                     $pwVal = ''
+                    $rawVal = ''
                     if ($null -ne $val.PSObject.Properties['password'] -and $null -ne $val.password) {
                         $storedPw = [string]$val.password
                         if (-not [string]::IsNullOrEmpty($storedPw) -and -not $storedPw.StartsWith('dpapi:', [System.StringComparison]::Ordinal)) {
                             $needsMigration = $true
                         }
-                        $pwVal = Unprotect-RustDeskSecret -StoredValue $storedPw
+                        # M-6: one undecryptable value (other user / other PC / corrupted) must not stop gui-pw or gui.
+                        # The entry is treated as not set; the original stored value is kept for write-back.
+                        try {
+                            $pwVal = Unprotect-RustDeskSecret -StoredValue $storedPw
+                        }
+                        catch {
+                            $pwVal = ''
+                            $rawVal = $storedPw
+                            [Console]::Error.WriteLine("WARNING: cannot decrypt the stored RustDesk password for '$normKey' (treated as not set; run: pc gui-pw setup $normKey -Rotate): $(([string]$_.Exception.Message).Trim())")
+                        }
                     }
                     $updVal = ''
                     if ($null -ne $val.PSObject.Properties['updatedAt'] -and $null -ne $val.updatedAt) {
@@ -1674,6 +1773,7 @@ function Read-RustDeskPasswordStore {
                         password    = $pwVal
                         updatedAt   = $updVal
                         provisioned = $provVal
+                        rawPassword = $rawVal
                     }
                 }
             }
@@ -1705,8 +1805,17 @@ function Write-RustDeskPasswordStore {
     foreach ($key in @($Store.passwords.Keys)) {
         $entry = $Store.passwords[$key]
         if ($null -eq $entry) { continue }
+        $plain = [string]$entry['password']
+        $storedOut = ''
+        if (-not [string]::IsNullOrEmpty($plain)) {
+            $storedOut = Protect-RustDeskSecret -PlainText $plain
+        }
+        elseif ($entry.Contains('rawPassword') -and -not [string]::IsNullOrEmpty([string]$entry['rawPassword'])) {
+            # M-6: keep a value we could not decrypt exactly as it was stored.
+            $storedOut = [string]$entry['rawPassword']
+        }
         $outPasswords[$key] = [ordered]@{
-            password    = (Protect-RustDeskSecret -PlainText ([string]$entry['password']))
+            password    = $storedOut
             updatedAt   = [string]$entry['updatedAt']
             provisioned = [bool]$entry['provisioned']
         }
@@ -1716,7 +1825,8 @@ function Write-RustDeskPasswordStore {
         passwords = $outPasswords
     }
     $json = $outStore | ConvertTo-Json -Depth 6
-    Write-Utf8File -Path $path -Content ($json + "`n")
+    # m-2: temp file + replace, so a crash mid-write never loses the existing store.
+    Write-MsgStateFileAtomic -Path $path -Content ($json + "`n")
     if (-not (Test-IsWindowsHost)) {
         try { & chmod 600 -- $path 2>&1 | Out-Null } catch { Write-Warning "Failed to chmod 600 ${path}: $($_.Exception.Message)" }
         return
@@ -1812,6 +1922,7 @@ function Invoke-SshWithStdin {
         [int]$ConnectTimeout = 8,
         [int]$TimeoutMs = 60000
     )
+    Assert-SafeSshAlias -Alias $Alias
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'ssh.exe'
     $psi.Arguments = "-o BatchMode=yes -o ConnectTimeout=$ConnectTimeout $Alias " + (ConvertTo-WinArg -Value $RemoteCommand)
@@ -1826,7 +1937,7 @@ function Invoke-SshWithStdin {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     try {
-        [void]$proc.Start()
+        Start-ProcessNoBom -Process $proc
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
         $writer = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, (Get-Utf8NoBom))
@@ -1980,6 +2091,16 @@ function Invoke-GuiPw {
         if ([string]::Equals($hostKey, $localKey, [System.StringComparison]::OrdinalIgnoreCase)) {
             $isLocal = $true
         }
+    }
+
+    # M-6: validate that the password store can be read and written (DPAPI) BEFORE the password on the
+    # target is changed, so a store problem never leaves a new password that was not saved.
+    try {
+        $null = Read-RustDeskPasswordStore
+        $null = Protect-RustDeskSecret -PlainText 'store-check-0000'
+    }
+    catch {
+        throw "RustDesk password store is not usable; the password on '$hostKey' was NOT changed: $($_.Exception.Message)"
     }
 
     $pw = ''
@@ -2146,13 +2267,18 @@ Write-Output 'OK'
         }
     }
 
-    $store = Read-RustDeskPasswordStore
-    $store.passwords[$hostKey] = [ordered]@{
-        password    = $pw
-        updatedAt   = (Get-Date).ToString('o')
-        provisioned = $true
+    try {
+        $store = Read-RustDeskPasswordStore
+        $store.passwords[$hostKey] = [ordered]@{
+            password    = $pw
+            updatedAt   = (Get-Date).ToString('o')
+            provisioned = $true
+        }
+        Write-RustDeskPasswordStore -Store $store
     }
-    Write-RustDeskPasswordStore -Store $store
+    catch {
+        throw "The RustDesk password on '$hostKey' was changed but could not be saved locally ($($_.Exception.Message)). Fix the store, then run: pc gui-pw setup $hostKey -Rotate"
+    }
     Write-Output "Configured RustDesk permanent password for $hostKey."
 }
 
@@ -2257,7 +2383,7 @@ function Get-LegacyLeftoverWarnings {
             if (-not (Test-Path -LiteralPath $f)) { continue }
             $text = [System.IO.File]::ReadAllText($f)
             # MIGRATION(legacy-names): old managed-block markers in ssh_config / sshd_config.
-            if ($text -match '#\s*BEGIN\s+TWO-PC-BRIDGE') {
+            if ($text -match '#\s*BEGIN\s+(TWO-)?PC-BRIDGE') {
                 $warnings += "legacy managed-block marker found in $f (re-run setup/Install-Bridge.ps1 / setup/Register-PeerKey.ps1)"
             }
         }
@@ -2795,7 +2921,8 @@ function Select-MsgVisible {
         [object]$Endpoint,
         [bool]$Everyone
     )
-    $list = @($Messages)
+    # M-1: drop $null so an empty result stays an empty array under PS 5.1.
+    $list = @($Messages | Where-Object { $null -ne $_ })
     if ($Everyone -or $Endpoint.TokenKind -ne 'admin' -or [string]::IsNullOrWhiteSpace($Endpoint.SelfId)) {
         return $list
     }
@@ -2808,7 +2935,8 @@ function Write-MsgList {
         [string]$SelfId,
         [bool]$Json
     )
-    $list = @($Messages)
+    # M-1: zero messages must print [] and exit 0 under PS 5.1 (no $null element, no .Count on $null).
+    $list = @($Messages | Where-Object { $null -ne $_ })
     if ($Json) {
         if ($list.Count -eq 0) {
             Write-Output '[]'
@@ -3013,9 +3141,8 @@ function Invoke-MsgWait {
                 })
             if ($fresh.Count -gt 0) {
                 Write-MsgList -Messages $fresh -SelfId $ep.SelfId -Json $json
-                if ($useCursor -or $base -le $cursor) {
-                    if ($res.MaxSeq -gt $cursor) { Write-MsgCursor -HubId $ep.HubId -LastSeq $res.MaxSeq }
-                }
+                # m-5: shown messages always advance the read position when they are past it (also with -Since).
+                if ($res.MaxSeq -gt $cursor) { Write-MsgCursor -HubId $ep.HubId -LastSeq $res.MaxSeq }
                 exit 0
             }
             if ($res.MaxSeq -gt $base) { $base = $res.MaxSeq }
@@ -3052,6 +3179,8 @@ function Invoke-MsgLogin {
         if ($pos.Count -ne 2) { throw 'usage: pc msg login <hubUrl> <msgToken> [-HostId <id>]' }
         $url = $pos[0].Trim()
         $token = $pos[1].Trim()
+        # m-8: never echo a message token in an error (e.g. when the two arguments are swapped).
+        if ($url.StartsWith('msg_', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'invalid hub URL: (looks like a message token; hidden) - usage: pc msg login <hubUrl> <msgToken>' }
         if ($url -notmatch '^http://[A-Za-z0-9.\-\[\]:]+/?$') { throw "invalid hub URL: $url (expected http://<host>[:<port>])" }
         if ($token -cnotmatch '^msg_[A-Za-z0-9_-]{43}$') { throw 'invalid message token (expected msg_ followed by 43 base64url characters)' }
         $hostId = ''

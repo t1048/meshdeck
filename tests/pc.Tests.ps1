@@ -295,10 +295,12 @@ Invoke-TestCase -Name 'Build-AgentCommand flags for AllowWrite, ModelHint, agy, 
     Assert-True ($cWrite.Contains('--model sonnet')) 'Missing --model sonnet for ModelHint=lighter'
 
     $agyCmd = Build-AgentCommand -Engine 'agy' -Prompt 'hello'
-    Assert-True ($agyCmd.Contains('& agy -p $promptText --output-format json')) 'Unexpected agy command'
+    # M-4: agy/cursor are started through Invoke-SafeNative (argv-quoted, no cmd.exe), never '& agy -p $promptText'.
+    Assert-True ($agyCmd.Contains("Invoke-SafeNative -N 'agy' -A @('-p', `$promptText, '--output-format', 'json')")) 'Unexpected agy command'
+    Assert-True (-not $agyCmd.Contains('& agy ')) 'agy must not be invoked through PowerShell native argument passing'
 
     $curRo = Build-AgentCommand -Engine 'cursor' -Prompt 'check'
-    Assert-True ($curRo.Contains('--output-format json')) 'Missing cursor json output'
+    Assert-True ($curRo.Contains("'--output-format', 'json'")) 'Missing cursor json output'
     Assert-True (-not $curRo.Contains('--force')) 'cursor read-only must not include --force'
 
     $curRw = Build-AgentCommand -Engine 'cursor' -Prompt 'fix' -AllowWrite
