@@ -1,4 +1,4 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $script:RepoBridgeRoot = Split-Path -Parent $PSScriptRoot
@@ -526,6 +526,144 @@ exit 0
 
         $res400b = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/api/runs/bad%24id!"
         Assert-Equal $res400b.StatusCode 400 'RunId with invalid chars should return 400'
+    }
+
+    # Test (m): POST /api/hosts/rustdesk-password/setup validates 401, 400 invalid id, 404 unknown host
+    Invoke-TestCase -Name 'POST /api/hosts/rustdesk-password/setup validates 401, 400 invalid id, 404 unknown host' -Body {
+        $badIdBody = (@{ id = 'bad id!' } | ConvertTo-Json -Compress)
+        $rBad = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/rustdesk-password/setup" -BodyJson $badIdBody
+        Assert-Equal $rBad.StatusCode 400 'Invalid host id should return 400'
+        $objBad = $rBad.Text | ConvertFrom-Json
+        Assert-True (-not [bool]$objBad.ok) 'Expected ok=false for invalid id'
+
+        $unknownBody = (@{ id = 'no-such-host' } | ConvertTo-Json -Compress)
+        $r404 = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/rustdesk-password/setup" -BodyJson $unknownBody
+        Assert-Equal $r404.StatusCode 404 'Unknown host should return 404'
+        $obj404 = $r404.Text | ConvertFrom-Json
+        Assert-True (-not [bool]$obj404.ok) 'Expected ok=false for unknown host'
+
+        # 401 unauthorized when accessed via non-loopback LAN IP without token
+        $health = (Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/api/health").Text | ConvertFrom-Json
+        $lanBase = [string]$health.lanUrl
+        if (-not [string]::IsNullOrWhiteSpace($lanBase) -and -not $lanBase.Contains('127.0.0.1') -and -not $lanBase.Contains('localhost')) {
+            $r401 = Invoke-RawHttp -Method 'POST' -Uri "$lanBase/api/hosts/rustdesk-password/setup" -BodyJson $unknownBody
+            Assert-Equal $r401.StatusCode 401 'Non-local unauthenticated request should return 401'
+        } else {
+            $serverRaw = [System.IO.File]::ReadAllText($script:ServerScript, $utf8NoBom)
+            Assert-True ($serverRaw.Contains('Unauthorized POST /api/hosts/rustdesk-password/setup')) 'server.ps1 must enforce 401 unauthorized on /api/hosts/rustdesk-password/setup'
+        }
+    }
+
+    # Test (n): POST /api/hosts/rustdesk-password/reveal validates 401, 400, 404 unknown/unconfigured, and 200 when configured
+    Invoke-TestCase -Name 'POST /api/hosts/rustdesk-password/reveal validates 401, 400, 404, and 200 reveal' -Body {
+        $badIdBody = (@{ id = 'bad id!' } | ConvertTo-Json -Compress)
+        $rBad = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/rustdesk-password/reveal" -BodyJson $badIdBody
+        Assert-Equal $rBad.StatusCode 400 'Invalid host id should return 400'
+        $objBad = $rBad.Text | ConvertFrom-Json
+        Assert-True (-not [bool]$objBad.ok) 'Expected ok=false for invalid id'
+
+        $unknownBody = (@{ id = 'no-such-host' } | ConvertTo-Json -Compress)
+        $r404Host = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/rustdesk-password/reveal" -BodyJson $unknownBody
+        Assert-Equal $r404Host.StatusCode 404 'Unknown host should return 404'
+
+        $newPcBody = (@{ id = 'new-pc' } | ConvertTo-Json -Compress)
+        $r404Unset = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/rustdesk-password/reveal" -BodyJson $newPcBody
+        Assert-Equal $r404Unset.StatusCode 404 'Unconfigured host password should return 404'
+        $objUnset = $r404Unset.Text | ConvertFrom-Json
+        Assert-True (-not [bool]$objUnset.ok) 'Expected ok=false for unconfigured host'
+
+        # 401 unauthorized when accessed via non-loopback LAN IP without token
+        $health = (Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/api/health").Text | ConvertFrom-Json
+        $lanBase = [string]$health.lanUrl
+        if (-not [string]::IsNullOrWhiteSpace($lanBase) -and -not $lanBase.Contains('127.0.0.1') -and -not $lanBase.Contains('localhost')) {
+            $r401 = Invoke-RawHttp -Method 'POST' -Uri "$lanBase/api/hosts/rustdesk-password/reveal" -BodyJson $newPcBody
+            Assert-Equal $r401.StatusCode 401 'Non-local unauthenticated request should return 401'
+        } else {
+            $serverRaw = [System.IO.File]::ReadAllText($script:ServerScript, $utf8NoBom)
+            Assert-True ($serverRaw.Contains('Unauthorized POST /api/hosts/rustdesk-password/reveal')) 'server.ps1 must enforce 401 unauthorized on /api/hosts/rustdesk-password/reveal'
+        }
+
+        # Register temporary password in isolated temp state and verify 200 reveal, then clean up
+        $rdPwFile = Join-Path (Join-Path $tmpRoot 'state') 'rustdesk-passwords.json'
+        $testPw = 'TestRevealPw1234567890AB'
+        $testUpd = '2026-12-19T06:00:00Z'
+        $pwPayload = (@{
+            version = 1
+            passwords = @{
+                'new-pc' = @{
+                    password = $testPw
+                    updatedAt = $testUpd
+                    provisioned = $true
+                }
+            }
+        } | ConvertTo-Json -Depth 5)
+        try {
+            [System.IO.File]::WriteAllText($rdPwFile, $pwPayload, $utf8NoBom)
+            $r200 = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/rustdesk-password/reveal" -BodyJson $newPcBody
+            Assert-Equal $r200.StatusCode 200 'Configured host password reveal should return 200'
+            $obj200 = $r200.Text | ConvertFrom-Json
+            Assert-True ([bool]$obj200.ok) 'Expected ok=true'
+            Assert-Equal $obj200.id 'new-pc' 'Expected id=new-pc'
+            Assert-Equal $obj200.password $testPw 'Expected revealed password to match stored value'
+            Assert-Equal $obj200.updatedAt $testUpd 'Expected updatedAt to match stored value'
+        }
+        finally {
+            if (Test-Path -LiteralPath $rdPwFile) {
+                Remove-Item -LiteralPath $rdPwFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    # Test (o): POST /api/hosts/gui validates 401, 400 invalid id, 404 unknown host, 400 hub/local host
+    Invoke-TestCase -Name 'POST /api/hosts/gui validates 401, 400 invalid id, 404 unknown host, and 400 hub host' -Body {
+        $badIdBody = (@{ id = 'bad id!' } | ConvertTo-Json -Compress)
+        $rBad = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/gui" -BodyJson $badIdBody
+        Assert-Equal $rBad.StatusCode 400 'Invalid host id should return 400'
+        $objBad = $rBad.Text | ConvertFrom-Json
+        Assert-True (-not [bool]$objBad.ok) 'Expected ok=false for invalid id'
+
+        $unknownBody = (@{ id = 'no-such-host' } | ConvertTo-Json -Compress)
+        $r404 = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/gui" -BodyJson $unknownBody
+        Assert-Equal $r404.StatusCode 404 'Unknown host should return 404'
+
+        $localBody = (@{ id = 'new-pc' } | ConvertTo-Json -Compress)
+        $rLocal = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/hosts/gui" -BodyJson $localBody
+        Assert-Equal $rLocal.StatusCode 400 'Hub/local host (new-pc) should return 400'
+        $objLocal = $rLocal.Text | ConvertFrom-Json
+        Assert-True (-not [bool]$objLocal.ok) 'Expected ok=false for hub/local host'
+
+        # 401 unauthorized when accessed via non-loopback LAN IP without token
+        $health = (Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/api/health").Text | ConvertFrom-Json
+        $lanBase = [string]$health.lanUrl
+        if (-not [string]::IsNullOrWhiteSpace($lanBase) -and -not $lanBase.Contains('127.0.0.1') -and -not $lanBase.Contains('localhost')) {
+            $r401 = Invoke-RawHttp -Method 'POST' -Uri "$lanBase/api/hosts/gui" -BodyJson $localBody
+            Assert-Equal $r401.StatusCode 401 'Non-local unauthenticated request should return 401'
+        } else {
+            $serverRaw = [System.IO.File]::ReadAllText($script:ServerScript, $utf8NoBom)
+            Assert-True ($serverRaw.Contains('Unauthorized POST /api/hosts/gui')) 'server.ps1 must enforce 401 unauthorized on /api/hosts/gui'
+        }
+    }
+
+    # Test (p): Static checks for RustDesk permanent password support in setup scripts and hidden UI management
+    Invoke-TestCase -Name 'Install-Bridge.ps1 and install-bridge.sh include RustDesk password support, and index.html hides password UI' -Body {
+        $installPs1Path = Join-Path (Join-Path $script:RepoBridgeRoot 'setup') 'Install-Bridge.ps1'
+        $installPs1Raw = [System.IO.File]::ReadAllText($installPs1Path, $utf8NoBom)
+        Assert-True ($installPs1Raw.Contains('verification-method')) 'Install-Bridge.ps1 missing verification-method'
+        Assert-True ($installPs1Raw.Contains('use-both-passwords')) 'Install-Bridge.ps1 missing use-both-passwords'
+        Assert-True ($installPs1Raw.Contains('RustDeskPassword')) 'Install-Bridge.ps1 missing RustDeskPassword'
+
+        $installShPath = Join-Path (Join-Path $script:RepoBridgeRoot 'setup') 'install-bridge.sh'
+        $installShRaw = [System.IO.File]::ReadAllText($installShPath, $utf8NoBom)
+        Assert-True ($installShRaw.Contains('verification-method')) 'install-bridge.sh missing verification-method'
+        Assert-True ($installShRaw.Contains('use-both-passwords')) 'install-bridge.sh missing use-both-passwords'
+        Assert-True ($installShRaw.Contains('pc-bridge-set-rustdesk-pw')) 'install-bridge.sh missing pc-bridge-set-rustdesk-pw'
+        Assert-True ($installShRaw.Contains('--rustdesk-password')) 'install-bridge.sh missing --rustdesk-password'
+
+        $indexPath = Join-Path (Join-Path $script:RepoBridgeRoot 'dashboard') 'index.html'
+        $indexRaw = [System.IO.File]::ReadAllText($indexPath, $utf8NoBom)
+        Assert-True (-not $indexRaw.Contains('PW 設定')) 'index.html must not expose PW 設定 UI'
+        Assert-True (-not $indexRaw.Contains('PW コピー')) 'index.html must not expose PW コピー UI'
+        Assert-True (-not $indexRaw.Contains('/api/hosts/rustdesk-password/')) 'index.html must not expose /api/hosts/rustdesk-password/ endpoints'
     }
 }
 finally {

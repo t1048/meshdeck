@@ -3,6 +3,8 @@ hub/token.txt
 hub/config.json
 bridge/dashboard/token.txt
 bridge/config/hosts.json
+bridge/state/rustdesk-passwords.json
+bridge/state/*.log
 OLD_PC_PROMPT.md
 
 # Local state & handoff artifacts

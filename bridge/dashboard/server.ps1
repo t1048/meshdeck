@@ -19,6 +19,7 @@ $ConfigDir = Join-Path $BridgeRoot "config"
 $HostsFile = Join-Path $ConfigDir "hosts.json"
 $CapabilitiesFile = Join-Path $StateDir "capabilities.json"
 $PendingHostsFile = Join-Path $StateDir "pending-hosts.json"
+$RustDeskPasswordsFile = Join-Path $StateDir "rustdesk-passwords.json"
 $TokenFile = Join-Path $DashboardDir "token.txt"
 $IndexFile = Join-Path $DashboardDir "index.html"
 $LegacyOldPcPubFile = Join-Path $StateDir "old-pc.pub"
@@ -660,6 +661,7 @@ function Get-ReasonPhrase {
         411 { return "Length Required" }
         413 { return "Payload Too Large" }
         500 { return "Internal Server Error" }
+        502 { return "Bad Gateway" }
         default { return "OK" }
     }
 }
@@ -925,6 +927,63 @@ function Build-SetupZip {
     Write-DashboardLog "Auto-built setup zip at $SetupZipFile"
 }
 
+function Read-RustDeskPasswordMap {
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $RustDeskPasswordsFile -PathType Leaf)) {
+        return $map
+    }
+    try {
+        $raw = [System.IO.File]::ReadAllText($RustDeskPasswordsFile, $Utf8NoBom)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $map }
+        $parsed = $raw | ConvertFrom-Json
+        $pwObj = Get-PropVal -Obj $parsed -Name "passwords" -Default $null
+        if ($null -eq $pwObj) { return $map }
+        if ($pwObj -is [System.Collections.IDictionary]) {
+            foreach ($k in $pwObj.Keys) {
+                $hid = ([string]$k).Trim().ToLowerInvariant()
+                if ([string]::IsNullOrWhiteSpace($hid)) { continue }
+                $v = $pwObj[$k]
+                $pw = [string](Get-PropVal -Obj $v -Name "password" -Default "")
+                if ([string]::IsNullOrWhiteSpace($pw)) { continue }
+                $upd = Get-PropVal -Obj $v -Name "updatedAt" -Default $null
+                $updStr = $null
+                if ($null -ne $upd -and -not [string]::IsNullOrWhiteSpace([string]$upd)) {
+                    $updStr = [string]$upd
+                }
+                $prov = [bool](Get-PropVal -Obj $v -Name "provisioned" -Default $false)
+                $map[$hid] = @{
+                    password = $pw
+                    updatedAt = $updStr
+                    provisioned = $prov
+                }
+            }
+        } else {
+            foreach ($p in $pwObj.PSObject.Properties) {
+                $hid = ([string]$p.Name).Trim().ToLowerInvariant()
+                if ([string]::IsNullOrWhiteSpace($hid)) { continue }
+                $v = $p.Value
+                $pw = [string](Get-PropVal -Obj $v -Name "password" -Default "")
+                if ([string]::IsNullOrWhiteSpace($pw)) { continue }
+                $upd = Get-PropVal -Obj $v -Name "updatedAt" -Default $null
+                $updStr = $null
+                if ($null -ne $upd -and -not [string]::IsNullOrWhiteSpace([string]$upd)) {
+                    $updStr = [string]$upd
+                }
+                $prov = [bool](Get-PropVal -Obj $v -Name "provisioned" -Default $false)
+                $map[$hid] = @{
+                    password = $pw
+                    updatedAt = $updStr
+                    provisioned = $prov
+                }
+            }
+        }
+    } catch {
+        Write-DashboardLog "Failed to parse rustdesk-passwords.json: $($_.Exception.Message)"
+        return @{}
+    }
+    return $map
+}
+
 function Get-HostsStatusList {
     param([bool]$Authorized = $false)
     $cfg = Read-HostsConfig
@@ -932,6 +991,7 @@ function Get-HostsStatusList {
     $list = New-Object System.Collections.Generic.List[object]
     if ($null -eq $hostsObj) { return @() }
     $localComp = $env:COMPUTERNAME
+    $rdPwMap = Read-RustDeskPasswordMap
     foreach ($p in $hostsObj.PSObject.Properties) {
         $id = [string]$p.Name
         $h = $p.Value
@@ -987,6 +1047,16 @@ function Get-HostsStatusList {
                 $regCmd = Get-RegisterCommand -KeyPath $keyPath
             }
         }
+        $idLower = $id.Trim().ToLowerInvariant()
+        $rdPwConfigured = $false
+        $rdPwUpdatedAt = $null
+        if ($rdPwMap.ContainsKey($idLower)) {
+            $rdEntry = $rdPwMap[$idLower]
+            if ($null -ne $rdEntry -and -not [string]::IsNullOrWhiteSpace([string]$rdEntry.password)) {
+                $rdPwConfigured = $true
+                $rdPwUpdatedAt = $rdEntry.updatedAt
+            }
+        }
         $list.Add([ordered]@{
             id = $id
             name = $id
@@ -1005,6 +1075,8 @@ function Get-HostsStatusList {
             pubKeyUploaded = $pubKeyUploaded
             pubKey = $pubKeyText
             registerCommand = $regCmd
+            rustdeskPasswordConfigured = $rdPwConfigured
+            rustdeskPasswordUpdatedAt = $rdPwUpdatedAt
         })
     }
     return $list.ToArray()
@@ -2155,20 +2227,209 @@ try {
                     continue
                 }
                 $rdp = [bool](Get-PropVal -Obj $parsedReq.body -Name "rdp" -Default $false)
+                $force = [bool](Get-PropVal -Obj $parsedReq.body -Name "force" -Default $false)
+                if ($rdp) {
+                    if (-not (Test-Path -LiteralPath $PcScriptPath -PathType Leaf)) {
+                        Send-JsonResponse -Stream $stream -StatusCode 500 -Data ([ordered]@{ ok = $false; error = "pc.ps1 not found" })
+                        continue
+                    }
+                    $guiArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PcScriptPath`" gui $targetId -Rdp"
+                    Start-Process -FilePath "powershell.exe" -ArgumentList $guiArgs -WindowStyle Hidden | Out-Null
+                    Write-DashboardLog "Launched GUI connection for host '$targetId' (rdp=True) requested by $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
+                        ok = $true
+                        id = $targetId
+                        autoLogin = $false
+                        message = "GUI (RDP) 接続を起動しました"
+                    })
+                    continue
+                }
+
+                $lanAddr = ([string](Get-PropVal -Obj $hObj -Name "lan" -Default "")).Trim()
+                $tsAddr = ([string](Get-PropVal -Obj $hObj -Name "tailscale" -Default "")).Trim()
+                if ([string]::IsNullOrWhiteSpace($lanAddr) -and [string]::IsNullOrWhiteSpace($tsAddr)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "target host has no lan or tailscale address configured" })
+                    continue
+                }
+
+                $addr = ""
+                if ($force) {
+                    if (-not [string]::IsNullOrWhiteSpace($lanAddr)) {
+                        $addr = $lanAddr
+                    } else {
+                        $addr = $tsAddr
+                    }
+                } else {
+                    if (-not [string]::IsNullOrWhiteSpace($lanAddr) -and (Test-TcpPortFast -HostAddress $lanAddr -TargetPort 21118 -TimeoutMs 2000)) {
+                        $addr = $lanAddr
+                    } elseif (-not [string]::IsNullOrWhiteSpace($tsAddr) -and (Test-TcpPortFast -HostAddress $tsAddr -TargetPort 21118 -TimeoutMs 2000)) {
+                        $addr = $tsAddr
+                    }
+                    if ([string]::IsNullOrWhiteSpace($addr)) {
+                        $triedAddrs = @()
+                        if (-not [string]::IsNullOrWhiteSpace($lanAddr)) { $triedAddrs += $lanAddr }
+                        if (-not [string]::IsNullOrWhiteSpace($tsAddr)) { $triedAddrs += $tsAddr }
+                        $triedStr = $triedAddrs -join ", "
+                        $errDetail = "RustDesk (TCP 21118) へ接続できませんでした ($triedStr)。対象 PC の RustDesk サービスと直接 IP アクセスを確認してください。修復コマンド: pc gui-pw setup $targetId"
+                        Write-DashboardLog "RustDesk TCP 21118 unreachable for host '$targetId' ($triedStr) requested by $remoteIpStr"
+                        Send-JsonResponse -Stream $stream -StatusCode 502 -Data ([ordered]@{
+                            ok = $false
+                            id = $targetId
+                            error = $errDetail
+                            remediation = "pc gui-pw setup $targetId"
+                        })
+                        continue
+                    }
+                }
+
+                $rdPath = $null
+                $rdCmd = Get-Command rustdesk.exe -ErrorAction SilentlyContinue
+                if ($null -ne $rdCmd -and -not [string]::IsNullOrWhiteSpace($rdCmd.Source)) {
+                    $rdPath = $rdCmd.Source
+                } elseif (Test-Path -LiteralPath "C:\Program Files\RustDesk\rustdesk.exe" -PathType Leaf) {
+                    $rdPath = "C:\Program Files\RustDesk\rustdesk.exe"
+                }
+                if ([string]::IsNullOrWhiteSpace($rdPath)) {
+                    Write-DashboardLog "RustDesk executable not found for host '$targetId' requested by $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 500 -Data ([ordered]@{
+                        ok = $false
+                        id = $targetId
+                        error = "rustdesk.exe が見つかりません (PATH または C:\Program Files\RustDesk\rustdesk.exe を確認してください)"
+                    })
+                    continue
+                }
+
+                $rdPwMap = Read-RustDeskPasswordMap
+                $rdPw = ""
+                if ($rdPwMap.ContainsKey($targetId) -and $null -ne $rdPwMap[$targetId]) {
+                    $rdPw = [string]$rdPwMap[$targetId].password
+                }
+                if ([string]::IsNullOrWhiteSpace($rdPw)) {
+                    if (Test-Path -LiteralPath $PcScriptPath -PathType Leaf) {
+                        Write-DashboardLog "Auto-provisioning RustDesk permanent password for host '$targetId' before GUI launch"
+                        try {
+                            $autoSetupArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PcScriptPath`" gui-pw setup $targetId"
+                            $autoSetupRes = Invoke-PowerShellSync -Arguments $autoSetupArgs -TimeoutMs 60000
+                            if ($autoSetupRes.ExitCode -eq 0) {
+                                Write-DashboardLog "Auto-provisioned RustDesk permanent password for host '$targetId'"
+                                $rdPwMap = Read-RustDeskPasswordMap
+                                if ($rdPwMap.ContainsKey($targetId) -and $null -ne $rdPwMap[$targetId]) {
+                                    $rdPw = [string]$rdPwMap[$targetId].password
+                                }
+                            } else {
+                                $warnDetail = ($autoSetupRes.Stderr).Trim()
+                                if ([string]::IsNullOrWhiteSpace($warnDetail)) { $warnDetail = ($autoSetupRes.Stdout).Trim() }
+                                Write-DashboardLog "WARN: Auto-provisioning RustDesk password failed for host '$targetId' (exit=$($autoSetupRes.ExitCode)): $warnDetail"
+                            }
+                        } catch {
+                            Write-DashboardLog "WARN: Auto-provisioning RustDesk password threw for host '$targetId': $($_.Exception.Message)"
+                        }
+                    } else {
+                        Write-DashboardLog "WARN: Skipping RustDesk password auto-provisioning for host '$targetId' because pc.ps1 was not found"
+                    }
+                }
+                if (-not [string]::IsNullOrWhiteSpace($rdPw)) {
+                    Start-Process -FilePath $rdPath -ArgumentList @('--connect', $addr, '--password', $rdPw) | Out-Null
+                    $autoLogin = $true
+                } else {
+                    Start-Process -FilePath $rdPath -ArgumentList @('--connect', $addr) | Out-Null
+                    $autoLogin = $false
+                }
+                Write-DashboardLog "Launched RustDesk GUI for host '$targetId' (addr=$addr, autoLogin=$autoLogin, force=$force) requested by $remoteIpStr"
+                Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
+                    ok = $true
+                    id = $targetId
+                    autoLogin = $autoLogin
+                    message = "GUI 接続を起動しました"
+                })
+            }
+            elseif ($method -eq "POST" -and $path -eq "/api/hosts/rustdesk-password/setup") {
+                if (-not $authorized) {
+                    Write-DashboardLog "Unauthorized POST /api/hosts/rustdesk-password/setup from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
+                    continue
+                }
+                if (-not $isLocal) {
+                    Write-DashboardLog "Rejected non-local POST /api/hosts/rustdesk-password/setup from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 403 -Data ([ordered]@{ ok = $false; error = "local-only action" })
+                    continue
+                }
+                $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers
+                if (-not $parsedReq.ok) {
+                    Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data ([ordered]@{ ok = $false; error = $parsedReq.error })
+                    continue
+                }
+                $targetId = ([string](Get-PropVal -Obj $parsedReq.body -Name "id" -Default "")).Trim().ToLowerInvariant()
+                if ([string]::IsNullOrWhiteSpace($targetId) -or ($targetId -notmatch $HostIdPattern)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid id" })
+                    continue
+                }
+                $hostsMap = Read-HostsMapOrdered
+                if (-not $hostsMap.Contains($targetId)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 404 -Data ([ordered]@{ ok = $false; error = "host not found" })
+                    continue
+                }
                 if (-not (Test-Path -LiteralPath $PcScriptPath -PathType Leaf)) {
                     Send-JsonResponse -Stream $stream -StatusCode 500 -Data ([ordered]@{ ok = $false; error = "pc.ps1 not found" })
                     continue
                 }
-                $guiArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PcScriptPath`" gui $targetId"
-                if ($rdp) {
-                    $guiArgs += " -Rdp"
+                $rotate = [bool](Get-PropVal -Obj $parsedReq.body -Name "rotate" -Default $false)
+                $setupArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$PcScriptPath`" gui-pw setup $targetId"
+                if ($rotate) {
+                    $setupArgs += " -Rotate"
                 }
-                Start-Process -FilePath "powershell.exe" -ArgumentList $guiArgs -WindowStyle Hidden | Out-Null
-                Write-DashboardLog "Launched GUI connection for host '$targetId' (rdp=$rdp) requested by $remoteIpStr"
+                $setupRes = Invoke-PowerShellSync -Arguments $setupArgs -TimeoutMs 60000
+                if ($setupRes.ExitCode -eq 0) {
+                    Write-DashboardLog "Configured RustDesk permanent password for host '$targetId' (rotate=$rotate) requested by $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
+                        ok = $true
+                        id = $targetId
+                        message = "RustDesk 固定パスワードを設定しました"
+                    })
+                } else {
+                    $errMsg = ($setupRes.Stderr).Trim()
+                    if ([string]::IsNullOrWhiteSpace($errMsg)) { $errMsg = ($setupRes.Stdout).Trim() }
+                    if ([string]::IsNullOrWhiteSpace($errMsg)) { $errMsg = "gui-pw setup failed with exit code $($setupRes.ExitCode)" }
+                    Write-DashboardLog "Failed to configure RustDesk permanent password for host '$targetId' (rotate=$rotate, exit=$($setupRes.ExitCode)) requested by $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 500 -Data ([ordered]@{
+                        ok = $false
+                        error = $errMsg
+                    })
+                }
+            }
+            elseif ($method -eq "POST" -and $path -eq "/api/hosts/rustdesk-password/reveal") {
+                if (-not $authorized) {
+                    Write-DashboardLog "Unauthorized POST /api/hosts/rustdesk-password/reveal from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
+                    continue
+                }
+                $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers
+                if (-not $parsedReq.ok) {
+                    Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data ([ordered]@{ ok = $false; error = $parsedReq.error })
+                    continue
+                }
+                $targetId = ([string](Get-PropVal -Obj $parsedReq.body -Name "id" -Default "")).Trim().ToLowerInvariant()
+                if ([string]::IsNullOrWhiteSpace($targetId) -or ($targetId -notmatch $HostIdPattern)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid id" })
+                    continue
+                }
+                $hostsMap = Read-HostsMapOrdered
+                if (-not $hostsMap.Contains($targetId)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 404 -Data ([ordered]@{ ok = $false; error = "host not found" })
+                    continue
+                }
+                $rdPwMap = Read-RustDeskPasswordMap
+                if (-not $rdPwMap.ContainsKey($targetId) -or $null -eq $rdPwMap[$targetId] -or [string]::IsNullOrWhiteSpace([string]$rdPwMap[$targetId].password)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 404 -Data ([ordered]@{ ok = $false; error = "password not configured" })
+                    continue
+                }
+                $rdEntry = $rdPwMap[$targetId]
+                Write-DashboardLog "Revealed RustDesk password for host '$targetId' requested by $remoteIpStr"
                 Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
                     ok = $true
                     id = $targetId
-                    message = "GUI 接続を起動しました"
+                    password = [string]$rdEntry.password
+                    updatedAt = $rdEntry.updatedAt
                 })
             }
             elseif ($method -eq "POST" -and $path -eq "/api/hosts/ssh") {

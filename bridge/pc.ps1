@@ -311,7 +311,10 @@ Usage:
   pc wait <runId> [-TimeoutSec <sec>]
   pc logs <runId>
   pc quota [-Fresh] [-Json]
-  pc gui <host> [-Rdp] [-Force]
+  pc gui <host> [-Rdp] [-Force] [-NoAutoProvision]
+  pc gui-pw setup <host> [-Rotate] [-Password <pw>]
+  pc gui-pw show <host> [-Copy]
+  pc gui-pw list
   pc doctor [host]
   pc wake <host>
   pc help
@@ -330,6 +333,8 @@ Examples:
   pc agent mint-box -Engine claude -Prompt "Review repo" -Cwd /home/user/repo
   pc ide mint-box /home/user/repo
   pc gui old-pc -Rdp
+  pc gui-pw setup old-pc
+  pc gui-pw list
   pc wake old-pc
 "@
     Write-Output $helpText
@@ -1314,18 +1319,542 @@ function Invoke-Ide {
     Write-Output "Or in Antigravity UI, use: Create New Project > SSH Host... -> $($resolved.Alias)"
 }
 
+function Get-RustDeskPasswordStorePath {
+    return (Join-Path (Join-Path $PSScriptRoot 'state') 'rustdesk-passwords.json')
+}
+
+function ConvertTo-NormalizedRustDeskHostId {
+    param([string]$HostId)
+    if ([string]::IsNullOrWhiteSpace($HostId)) { return '' }
+    $norm = $HostId.Trim().ToLowerInvariant()
+    if ($norm.Length -gt 3 -and $norm.EndsWith('-ts', [System.StringComparison]::Ordinal)) {
+        $norm = $norm.Substring(0, $norm.Length - 3)
+    }
+    return $norm
+}
+
+function Test-ValidRustDeskPassword {
+    param([string]$Password)
+    if ([string]::IsNullOrEmpty($Password)) { return $false }
+    return ($Password -cmatch '^[A-Za-z0-9]{12,64}$')
+}
+
+function New-RustDeskRandomPassword {
+    param(
+        [int]$Length = 24
+    )
+    if ($Length -lt 12 -or $Length -gt 64) {
+        throw "Password length must be between 12 and 64."
+    }
+    $chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    $charCount = $chars.Length
+    $limit = [int]([Math]::Floor(256 / $charCount) * $charCount)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $buf = New-Object byte[] 1
+    $sb = New-Object System.Text.StringBuilder
+    try {
+        while ($sb.Length -lt $Length) {
+            $rng.GetBytes($buf)
+            $b = [int]$buf[0]
+            if ($b -lt $limit) {
+                [void]$sb.Append($chars[$b % $charCount])
+            }
+        }
+        return $sb.ToString()
+    }
+    finally {
+        $rng.Dispose()
+    }
+}
+
+function Read-RustDeskPasswordStore {
+    $path = Get-RustDeskPasswordStorePath
+    $passwords = [ordered]@{}
+    if (Test-Path -LiteralPath $path) {
+        $raw = Read-Utf8File -Path $path
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $parsed = $raw | ConvertFrom-Json
+            if ($null -ne $parsed -and $null -ne $parsed.PSObject.Properties['passwords'] -and $null -ne $parsed.passwords) {
+                foreach ($prop in $parsed.passwords.PSObject.Properties) {
+                    $normKey = ConvertTo-NormalizedRustDeskHostId -HostId $prop.Name
+                    if ([string]::IsNullOrWhiteSpace($normKey)) { continue }
+                    $val = $prop.Value
+                    if ($null -eq $val) { continue }
+                    $pwVal = ''
+                    if ($null -ne $val.PSObject.Properties['password'] -and $null -ne $val.password) {
+                        $pwVal = [string]$val.password
+                    }
+                    $updVal = ''
+                    if ($null -ne $val.PSObject.Properties['updatedAt'] -and $null -ne $val.updatedAt) {
+                        $updVal = [string]$val.updatedAt
+                    }
+                    $provVal = $false
+                    if ($null -ne $val.PSObject.Properties['provisioned'] -and $null -ne $val.provisioned) {
+                        $provVal = [bool]$val.provisioned
+                    }
+                    $passwords[$normKey] = [ordered]@{
+                        password    = $pwVal
+                        updatedAt   = $updVal
+                        provisioned = $provVal
+                    }
+                }
+            }
+        }
+    }
+    return [ordered]@{
+        version   = 1
+        passwords = $passwords
+    }
+}
+
+function Write-RustDeskPasswordStore {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Store
+    )
+    $path = Get-RustDeskPasswordStorePath
+    $json = $Store | ConvertTo-Json -Depth 6
+    Write-Utf8File -Path $path -Content ($json + "`n")
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+            $userGrant = "$($env:USERNAME):(F)"
+            $null = & icacls.exe $path /inheritance:r /grant:r $userGrant 'SYSTEM:(F)' 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Failed to restrict ACL on $path (icacls exit $LASTEXITCODE)."
+            }
+        }
+    }
+    catch {
+        Write-Warning "Failed to restrict ACL on ${path}: $($_.Exception.Message)"
+    }
+}
+
+function Get-StoredRustDeskPassword {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$HostId
+    )
+    $norm = ConvertTo-NormalizedRustDeskHostId -HostId $HostId
+    if ([string]::IsNullOrWhiteSpace($norm)) { return $null }
+    $store = Read-RustDeskPasswordStore
+    if ($store.passwords.Contains($norm)) {
+        $entry = $store.passwords[$norm]
+        if ($null -ne $entry -and -not [string]::IsNullOrWhiteSpace([string]$entry['password'])) {
+            return [PSCustomObject]@{
+                password    = [string]$entry['password']
+                updatedAt   = [string]$entry['updatedAt']
+                provisioned = [bool]$entry['provisioned']
+            }
+        }
+    }
+    return $null
+}
+
+function Set-LocalRustDeskTomlOption {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Key,
+        [Parameter(Mandatory = $true)][string]$Value
+    )
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
+        [void](New-Item -ItemType Directory -Path $parent -Force)
+    }
+    $utf8NoBom = Get-Utf8NoBom
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $Path) {
+        foreach ($ln in [System.IO.File]::ReadAllLines($Path, $utf8NoBom)) {
+            $lines.Add($ln)
+        }
+    }
+    $escapedKey = [regex]::Escape($Key)
+    $updated = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^\s*$escapedKey\s*=") {
+            $lines[$i] = "$Key = '$Value'"
+            $updated = $true
+            break
+        }
+    }
+    if (-not $updated) {
+        $optIdx = -1
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^\s*\[options\]\s*$') {
+                $optIdx = $i
+                break
+            }
+        }
+        if ($optIdx -ge 0) {
+            $lines.Insert($optIdx + 1, "$Key = '$Value'")
+        }
+        else {
+            if ($lines.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($lines[$lines.Count - 1])) {
+                $lines.Add('')
+            }
+            $lines.Add('[options]')
+            $lines.Add("$Key = '$Value'")
+        }
+    }
+    [System.IO.File]::WriteAllText($Path, (($lines.ToArray()) -join "`n") + "`n", $utf8NoBom)
+}
+
+function Invoke-SshWithStdin {
+    param(
+        [Parameter(Mandatory = $true)][string]$Alias,
+        [Parameter(Mandatory = $true)][string]$RemoteCommand,
+        [Parameter(Mandatory = $true)][string]$StdinText,
+        [int]$ConnectTimeout = 8,
+        [int]$TimeoutMs = 60000
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'ssh.exe'
+    $psi.Arguments = "-o BatchMode=yes -o ConnectTimeout=$ConnectTimeout $Alias " + (Quote-CmdArg $RemoteCommand)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $writer = New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream, (Get-Utf8NoBom))
+        try {
+            $writer.Write($StdinText)
+            $writer.Flush()
+        }
+        finally {
+            $writer.Close()
+        }
+        $done = $proc.WaitForExit($TimeoutMs)
+        if (-not $done) {
+            try { $proc.Kill() } catch {}
+            return [PSCustomObject]@{
+                ExitCode = 124
+                Stdout   = ''
+                Stderr   = "SSH command timed out after ${TimeoutMs}ms"
+                TimedOut = $true
+            }
+        }
+        $proc.WaitForExit()
+        return [PSCustomObject]@{
+            ExitCode = $proc.ExitCode
+            Stdout   = $outTask.GetAwaiter().GetResult()
+            Stderr   = $errTask.GetAwaiter().GetResult()
+            TimedOut = $false
+        }
+    }
+    finally {
+        $proc.Dispose()
+    }
+}
+
+function Resolve-RustDeskExecutable {
+    $rd = Get-Command -Name 'rustdesk.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $rd -and -not [string]::IsNullOrWhiteSpace($rd.Source)) {
+        return $rd.Source
+    }
+    if (Test-Path -LiteralPath 'C:\Program Files\RustDesk\rustdesk.exe') {
+        return 'C:\Program Files\RustDesk\rustdesk.exe'
+    }
+    return $null
+}
+
+function Invoke-GuiPw {
+    param([string[]]$ArgsList)
+    if ($ArgsList.Count -lt 1) {
+        throw "Usage: pc gui-pw <setup <host> [-Rotate] [-Password <pw>] | show <host> [-Copy] | list>"
+    }
+    $sub = $ArgsList[0].ToLowerInvariant()
+    $hosts = Get-BridgeHosts
+    $localKey = ConvertTo-NormalizedRustDeskHostId -HostId (Get-LocalHostNameKey -Hosts $hosts)
+
+    if ($sub -eq 'list') {
+        $store = Read-RustDeskPasswordStore
+        $entries = @(Get-NormalizedHosts -Hosts $hosts)
+        Write-Output ("{0,-20} {1,-10} {2,-12} {3}" -f 'HOST', 'PLATFORM', 'STATUS', 'UPDATED_AT')
+        foreach ($e in $entries) {
+            $key = ConvertTo-NormalizedRustDeskHostId -HostId $e.Name
+            $plat = if ([string]::IsNullOrWhiteSpace($e.Platform)) { 'windows' } else { $e.Platform.ToLowerInvariant() }
+            $status = 'not-set'
+            $updatedAt = '-'
+            if ($store.passwords.Contains($key)) {
+                $item = $store.passwords[$key]
+                if ($null -ne $item -and -not [string]::IsNullOrWhiteSpace([string]$item['password'])) {
+                    $status = 'configured'
+                    if (-not [string]::IsNullOrWhiteSpace([string]$item['updatedAt'])) {
+                        $updatedAt = [string]$item['updatedAt']
+                    }
+                }
+            }
+            Write-Output ("{0,-20} {1,-10} {2,-12} {3}" -f $e.Name, $plat, $status, $updatedAt)
+        }
+        return
+    }
+
+    if ($sub -eq 'show') {
+        if ($ArgsList.Count -lt 2) {
+            throw "Usage: pc gui-pw show <host> [-Copy]"
+        }
+        $target = $ArgsList[1]
+        $copy = $false
+        for ($i = 2; $i -lt $ArgsList.Count; $i++) {
+            $flag = $ArgsList[$i].TrimStart('-').ToLowerInvariant()
+            if ($flag -eq 'copy') { $copy = $true }
+            else { throw "Unknown option for gui-pw show: $($ArgsList[$i])" }
+        }
+        $hostKey = ''
+        if ([string]::Equals($target.Trim(), 'local', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $hostKey = $localKey
+        }
+        else {
+            $resolvedShow = Resolve-BridgeHost -Target $target -Hosts $hosts
+            $hostKey = ConvertTo-NormalizedRustDeskHostId -HostId $resolvedShow.Host
+        }
+        $entry = Get-StoredRustDeskPassword -HostId $hostKey
+        if ($null -eq $entry) {
+            throw "No stored RustDesk password for host '$hostKey'. Run: pc gui-pw setup $hostKey"
+        }
+        if ($copy) {
+            Set-Clipboard -Value $entry.password
+            Write-Output "Copied RustDesk password for $hostKey to clipboard (********)."
+        }
+        else {
+            Write-Output $entry.password
+        }
+        return
+    }
+
+    if ($sub -ne 'setup') {
+        throw "Unknown gui-pw subcommand: $sub. Usage: pc gui-pw <setup|show|list>"
+    }
+
+    if ($ArgsList.Count -lt 2) {
+        throw "Usage: pc gui-pw setup <host> [-Rotate] [-Password <pw>]"
+    }
+    $target = $ArgsList[1]
+    $rotate = $false
+    $explicitPassword = ''
+    $hasExplicitPassword = $false
+    $i = 2
+    while ($i -lt $ArgsList.Count) {
+        $flag = $ArgsList[$i].TrimStart('-').ToLowerInvariant()
+        if ($flag -eq 'rotate') {
+            $rotate = $true
+        }
+        elseif ($flag -eq 'password') {
+            $i++
+            if ($i -ge $ArgsList.Count) {
+                throw "-Password requires a value."
+            }
+            $explicitPassword = $ArgsList[$i]
+            $hasExplicitPassword = $true
+        }
+        else {
+            throw "Unknown option for gui-pw setup: $($ArgsList[$i])"
+        }
+        $i++
+    }
+
+    $isLocal = $false
+    $hostKey = ''
+    $resolved = $null
+    if ([string]::Equals($target.Trim(), 'local', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $isLocal = $true
+        $hostKey = $localKey
+    }
+    else {
+        $resolved = Resolve-BridgeHost -Target $target -Hosts $hosts
+        $hostKey = ConvertTo-NormalizedRustDeskHostId -HostId $resolved.Host
+        if ([string]::Equals($hostKey, $localKey, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $isLocal = $true
+        }
+    }
+
+    $pw = ''
+    if ($hasExplicitPassword) {
+        if (-not (Test-ValidRustDeskPassword -Password $explicitPassword)) {
+            throw "Invalid password format. Must match ^[A-Za-z0-9]{12,64}$."
+        }
+        $pw = $explicitPassword
+    }
+    elseif (-not $rotate) {
+        $existing = Get-StoredRustDeskPassword -HostId $hostKey
+        if ($null -ne $existing -and (Test-ValidRustDeskPassword -Password $existing.password)) {
+            $pw = $existing.password
+        }
+        else {
+            $pw = New-RustDeskRandomPassword -Length 24
+        }
+    }
+    else {
+        $pw = New-RustDeskRandomPassword -Length 24
+    }
+
+    if ($isLocal) {
+        $rdPath = Resolve-RustDeskExecutable
+        if ([string]::IsNullOrWhiteSpace($rdPath)) {
+            throw "rustdesk.exe not found in PATH or C:\Program Files\RustDesk\rustdesk.exe"
+        }
+        $null = & $rdPath --password $pw 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to set local RustDesk password via rustdesk.exe (exit $LASTEXITCODE)."
+        }
+
+        $usrCfg = Join-Path $env:APPDATA 'RustDesk\config\RustDesk2.toml'
+        Set-LocalRustDeskTomlOption -Path $usrCfg -Key 'verification-method' -Value 'use-both-passwords'
+
+        $svcCfg = 'C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk2.toml'
+        try {
+            Set-LocalRustDeskTomlOption -Path $svcCfg -Key 'verification-method' -Value 'use-both-passwords'
+            $rdSvc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
+            if ($null -ne $rdSvc) {
+                Restart-Service -Name 'RustDesk' -Force -ErrorAction Stop
+            }
+        }
+        catch {
+            throw "Local RustDesk service config/restart requires Administrator privileges ($($_.Exception.Message)). Re-run in an elevated PowerShell or run: Install-Bridge.ps1 -RepairRustDesk -RustDeskPassword <password>"
+        }
+    }
+    else {
+        if (-not $resolved.Reachable) {
+            throw "Host unreachable: $target"
+        }
+        $platform = Get-ResolvedHostPlatform -Resolved $resolved
+        if ($platform -eq 'linux') {
+            $remoteUser = ''
+            if ($null -ne $resolved.PSObject.Properties['User'] -and -not [string]::IsNullOrWhiteSpace([string]$resolved.User)) {
+                $remoteUser = [string]$resolved.User
+            }
+            if (-not [string]::IsNullOrWhiteSpace($remoteUser)) {
+                $remoteCmd = 'sudo -n /usr/local/bin/pc-bridge-set-rustdesk-pw ' + (ConvertTo-PosixSingleQuoted -Value $remoteUser)
+            }
+            else {
+                $remoteCmd = 'sudo -n /usr/local/bin/pc-bridge-set-rustdesk-pw "$(id -un)"'
+            }
+            $res = Invoke-SshWithStdin -Alias $resolved.Alias -RemoteCommand $remoteCmd -StdinText ($pw + "`n") -TimeoutMs 60000
+            if ($res.ExitCode -ne 0) {
+                $errDetail = ($res.Stderr.Trim() + ' ' + $res.Stdout.Trim()).Trim()
+                throw "Failed to configure RustDesk password on Linux peer '$hostKey' (exit $($res.ExitCode)): $errDetail`nIf the helper wrapper or sudoers rule is missing, run on peer:`n  bash ~/PCsetup/bridge/setup/install-bridge.sh --repair-rustdesk --allow-bridge-sudo"
+            }
+        }
+        else {
+            $remotePs = @'
+$ErrorActionPreference = 'Stop'
+$pw = [Console]::In.ReadLine()
+if ($null -eq $pw) { $pw = '' }
+$pw = $pw.Trim()
+if ($pw -cnotmatch '^[A-Za-z0-9]{12,64}$') {
+    [Console]::Error.WriteLine('INVALID_PASSWORD')
+    exit 2
+}
+$rdPath = $null
+$rdCmd = Get-Command -Name 'rustdesk.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($null -ne $rdCmd -and -not [string]::IsNullOrWhiteSpace($rdCmd.Source)) {
+    $rdPath = $rdCmd.Source
+} elseif (Test-Path -LiteralPath 'C:\Program Files\RustDesk\rustdesk.exe') {
+    $rdPath = 'C:\Program Files\RustDesk\rustdesk.exe'
+}
+if ([string]::IsNullOrWhiteSpace($rdPath)) {
+    [Console]::Error.WriteLine('RUSTDESK_NOT_FOUND')
+    exit 3
+}
+$null = & $rdPath --password $pw 2>&1
+if ($LASTEXITCODE -ne 0) {
+    [Console]::Error.WriteLine("RUSTDESK_SET_PW_FAILED:$LASTEXITCODE")
+    exit 4
+}
+function Set-TomlOpt {
+    param([string]$Path, [string]$Key, [string]$Value)
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
+        [void](New-Item -ItemType Directory -Path $parent -Force)
+    }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $Path) {
+        foreach ($ln in [System.IO.File]::ReadAllLines($Path, $enc)) { $lines.Add($ln) }
+    }
+    $esc = [regex]::Escape($Key)
+    $updated = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^\s*$esc\s*=") {
+            $lines[$i] = "$Key = '$Value'"
+            $updated = $true
+            break
+        }
+    }
+    if (-not $updated) {
+        $optIdx = -1
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^\s*\[options\]\s*$') { $optIdx = $i; break }
+        }
+        if ($optIdx -ge 0) {
+            $lines.Insert($optIdx + 1, "$Key = '$Value'")
+        } else {
+            if ($lines.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($lines[$lines.Count - 1])) { $lines.Add('') }
+            $lines.Add('[options]')
+            $lines.Add("$Key = '$Value'")
+        }
+    }
+    [System.IO.File]::WriteAllText($Path, (($lines.ToArray()) -join "`n") + "`n", $enc)
+}
+$usrCfg = Join-Path $env:APPDATA 'RustDesk\config\RustDesk2.toml'
+Set-TomlOpt -Path $usrCfg -Key 'verification-method' -Value 'use-both-passwords'
+$svcCfg = 'C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk2.toml'
+try {
+    Set-TomlOpt -Path $svcCfg -Key 'verification-method' -Value 'use-both-passwords'
+    $rdSvc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
+    if ($null -ne $rdSvc) {
+        Restart-Service -Name 'RustDesk' -Force -ErrorAction Stop
+    }
+} catch {
+    [Console]::Error.WriteLine("ADMIN_REQUIRED: $($_.Exception.Message)")
+    exit 5
+}
+Write-Output 'OK'
+'@
+            $encCmd = ConvertTo-EncodedPsCommand -Script $remotePs -Shell 'powershell'
+            $res = Invoke-SshWithStdin -Alias $resolved.Alias -RemoteCommand $encCmd -StdinText ($pw + "`n") -TimeoutMs 60000
+            if ($res.ExitCode -ne 0) {
+                $errDetail = $res.Stderr.Trim()
+                if ($res.ExitCode -eq 5 -or $errDetail -match 'ADMIN_REQUIRED|Access is denied|UnauthorizedAccess') {
+                    throw "Insufficient privileges to configure RustDesk service on Windows peer '$hostKey' ($errDetail).`nRun as Administrator on '$hostKey':`n  Install-Bridge.ps1 -RepairRustDesk -RustDeskPassword <password>"
+                }
+                throw "Failed to configure RustDesk password on Windows peer '$hostKey' (exit $($res.ExitCode)): $errDetail"
+            }
+        }
+    }
+
+    $store = Read-RustDeskPasswordStore
+    $store.passwords[$hostKey] = [ordered]@{
+        password    = $pw
+        updatedAt   = (Get-Date).ToString('o')
+        provisioned = $true
+    }
+    Write-RustDeskPasswordStore -Store $store
+    Write-Output "Configured RustDesk permanent password for $hostKey."
+}
+
 function Invoke-Gui {
     param([string[]]$ArgsList)
     if ($ArgsList.Count -lt 1) {
-        throw "Usage: pc gui <host> [-Rdp] [-Force]"
+        throw "Usage: pc gui <host> [-Rdp] [-Force] [-NoAutoProvision]"
     }
     $target = $ArgsList[0]
     $rdp = $false
     $force = $false
+    $noAutoProvision = $false
     for ($i = 1; $i -lt $ArgsList.Count; $i++) {
         $flag = $ArgsList[$i].TrimStart('-').ToLowerInvariant()
         if ($flag -eq 'rdp') { $rdp = $true }
         elseif ($flag -eq 'force') { $force = $true }
+        elseif ($flag -eq 'noautoprovision' -or $flag -eq 'no-auto-provision') { $noAutoProvision = $true }
     }
     $resolved = Resolve-BridgeHost -Target $target
     if ([string]::IsNullOrWhiteSpace($resolved.Address)) {
@@ -1359,19 +1888,29 @@ function Invoke-Gui {
             throw "RustDesk Direct IP port 21118 is NOT reachable on $($resolved.Address) (host=$($resolved.Host)).`nCheck: pc doctor $($resolved.Host)`nFix: $fixHint`n(Use -Force to launch RustDesk anyway.)"
         }
     }
-    $rd = Get-Command -Name 'rustdesk.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $rdPath = $null
-    if ($null -ne $rd) {
-        $rdPath = $rd.Source
-    }
-    elseif (Test-Path -LiteralPath 'C:\Program Files\RustDesk\rustdesk.exe') {
-        $rdPath = 'C:\Program Files\RustDesk\rustdesk.exe'
-    }
+    $rdPath = Resolve-RustDeskExecutable
     if ([string]::IsNullOrWhiteSpace($rdPath)) {
         throw "rustdesk.exe not found in PATH or C:\Program Files\RustDesk\rustdesk.exe (try -Rdp)"
     }
-    Start-Process -FilePath $rdPath -ArgumentList "--connect $($resolved.Address)" | Out-Null
-    Write-Output "Launched RustDesk -> $($resolved.Address)"
+    $pwEntry = Get-StoredRustDeskPassword -HostId $resolved.Host
+    if (($null -eq $pwEntry -or [string]::IsNullOrWhiteSpace([string]$pwEntry.password)) -and -not $noAutoProvision) {
+        try {
+            Invoke-GuiPw -ArgsList @('setup', $resolved.Host)
+            $pwEntry = Get-StoredRustDeskPassword -HostId $resolved.Host
+        }
+        catch {
+            Write-Warning "Auto-provisioning RustDesk password for $($resolved.Host) failed: $($_.Exception.Message)"
+        }
+    }
+    if ($null -ne $pwEntry -and -not [string]::IsNullOrWhiteSpace([string]$pwEntry.password)) {
+        Start-Process -FilePath $rdPath -ArgumentList @('--connect', $resolved.Address, '--password', [string]$pwEntry.password) | Out-Null
+        Write-Output "Launched RustDesk (auto-login) -> $($resolved.Address)"
+    }
+    else {
+        Start-Process -FilePath $rdPath -ArgumentList @('--connect', $resolved.Address) | Out-Null
+        Write-Output "Launched RustDesk -> $($resolved.Address)"
+        Write-Output "Tip: Run 'pc gui-pw setup $($resolved.Host)' to enable auto-login."
+    }
 }
 
 function Invoke-Doctor {
@@ -1470,6 +2009,7 @@ try {
         'logs'   { Invoke-Logs -ArgsList $Rest }
         'quota'  { Invoke-Quota -ArgsList $Rest }
         'gui'    { Invoke-Gui -ArgsList $Rest }
+        'gui-pw' { Invoke-GuiPw -ArgsList $Rest }
         'doctor' { Invoke-Doctor -ArgsList $Rest }
         'wake'   { Invoke-Wake -ArgsList $Rest }
         'help'   { Show-Help; exit 0 }

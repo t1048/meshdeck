@@ -1645,11 +1645,14 @@
   function fallbackCopy(text, done) {
     var ta = document.createElement("textarea");
     ta.value = text;
+    ta.setAttribute("readonly", "");
     ta.style.position = "fixed";
     ta.style.left = "-9999px";
+    ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
     try { document.execCommand("copy"); } catch (e) {}
+    ta.value = "";
     document.body.removeChild(ta);
     if (done) done();
   }

@@ -411,6 +411,122 @@ Invoke-TestCase -Name 'pc.ps1 help exits 0 and mentions ide' -Body {
     Assert-True ($text -match '\bide\b') 'Help output missing ide subcommand'
 }
 
+# --- 7. RustDesk permanent password (gui-pw) ---
+Invoke-TestCase -Name 'pc.ps1 help exits 0 and mentions gui-pw subcommand' -Body {
+    $outLines = & powershell -NoProfile -ExecutionPolicy Bypass -File $script:PcScript help 2>&1
+    $exit = $LASTEXITCODE
+    Assert-Equal $exit 0 'pc.ps1 help exit code'
+    $text = ($outLines -join "`n")
+    Assert-True ($text -match '\bgui-pw\b') 'Help output missing gui-pw subcommand'
+    Assert-True ($text.Contains('-NoAutoProvision')) 'Help output missing -NoAutoProvision option'
+}
+
+Invoke-TestCase -Name 'pc.ps1 gui-pw list exits 0 and lists hosts without exposing passwords' -Body {
+    $realHostsPath = Join-Path (Join-Path $script:BridgeRoot 'config') 'hosts.json'
+    if (-not (Test-Path -LiteralPath $realHostsPath)) {
+        Write-Output "  [INFO] bridge/config/hosts.json not present; skipping gui-pw list host check"
+        return
+    }
+    $hostsObj = Get-BridgeHosts
+    $norm = @(Get-NormalizedHosts -Hosts $hostsObj)
+
+    $outLines = & powershell -NoProfile -ExecutionPolicy Bypass -File $script:PcScript gui-pw list 2>&1
+    $exit = $LASTEXITCODE
+    Assert-Equal $exit 0 'pc.ps1 gui-pw list exit code'
+    $text = ($outLines -join "`n")
+
+    Assert-True ($text -match '\bHOST\b' -and $text -match '\bPLATFORM\b' -and $text -match '\bSTATUS\b' -and $text -match '\bUPDATED_AT\b') 'gui-pw list header missing'
+    foreach ($entry in $norm) {
+        Assert-True ($text.Contains($entry.Name)) "gui-pw list output missing host: $($entry.Name)"
+    }
+
+    # Ensure no stored plaintext password is ever printed by gui-pw list
+    $storePath = Join-Path (Join-Path $script:BridgeRoot 'state') 'rustdesk-passwords.json'
+    if (Test-Path -LiteralPath $storePath) {
+        $rawStore = [System.IO.File]::ReadAllText($storePath, (New-Object System.Text.UTF8Encoding($false)))
+        if (-not [string]::IsNullOrWhiteSpace($rawStore)) {
+            $parsed = $rawStore | ConvertFrom-Json
+            if ($null -ne $parsed -and $null -ne $parsed.PSObject.Properties['passwords'] -and $null -ne $parsed.passwords) {
+                foreach ($p in $parsed.passwords.PSObject.Properties) {
+                    $pw = ''
+                    if ($null -ne $p.Value -and $null -ne $p.Value.PSObject.Properties['password']) {
+                        $pw = [string]$p.Value.password
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($pw)) {
+                        Assert-True (-not $text.Contains($pw)) "gui-pw list must not expose stored password for $($p.Name)"
+                    }
+                }
+            }
+        }
+    }
+}
+
+function Import-PcPs1Function {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FunctionName
+    )
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:PcScript, [ref]$tokens, [ref]$parseErrors)
+    Assert-Equal $parseErrors.Count 0 'pc.ps1 should parse with zero syntax errors'
+    $fnAst = $ast.Find({
+        param($node)
+        ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and ($node.Name -eq $FunctionName)
+    }, $true)
+    Assert-True ($null -ne $fnAst) "Function '$FunctionName' not found in pc.ps1"
+    return $fnAst.Extent.Text
+}
+
+Invoke-TestCase -Name 'New-RustDeskRandomPassword generates 24-char alphanumeric password' -Body {
+    $fnDef = Import-PcPs1Function -FunctionName 'New-RustDeskRandomPassword'
+    Invoke-Expression $fnDef
+
+    $generated = @()
+    for ($i = 0; $i -lt 5; $i++) {
+        $pw = New-RustDeskRandomPassword
+        Assert-Equal $pw.Length 24 'Default password length should be 24'
+        Assert-True ($pw -cmatch '^[A-Za-z0-9]{24}$') "Generated password must match ^[A-Za-z0-9]{24}`$: $pw"
+        $generated += $pw
+    }
+    $uniqueCount = @($generated | Select-Object -Unique).Count
+    Assert-True ($uniqueCount -gt 1) 'Generated passwords should not all be identical'
+}
+
+Invoke-TestCase -Name 'Test-ValidRustDeskPassword accepts 12-64 alphanumeric and rejects invalid inputs' -Body {
+    $fnDef = Import-PcPs1Function -FunctionName 'Test-ValidRustDeskPassword'
+    Invoke-Expression $fnDef
+
+    # Valid inputs (12 to 64 ASCII alphanumeric)
+    Assert-True (Test-ValidRustDeskPassword -Password 'Abcd1234Efgh') '12-char alphanumeric should be accepted'
+    Assert-True (Test-ValidRustDeskPassword -Password 'AbCdEfGh12345678IjKlMnOp') '24-char alphanumeric should be accepted'
+    Assert-True (Test-ValidRustDeskPassword -Password ('A' * 64)) '64-char alphanumeric should be accepted'
+
+    # Invalid inputs (empty, too short, too long, symbols/spaces)
+    Assert-True (-not (Test-ValidRustDeskPassword -Password '')) 'Empty string should be rejected'
+    Assert-True (-not (Test-ValidRustDeskPassword -Password 'Abcd1234Efg')) '11-char password should be rejected'
+    Assert-True (-not (Test-ValidRustDeskPassword -Password ('A' * 65))) '65-char password should be rejected'
+    Assert-True (-not (Test-ValidRustDeskPassword -Password 'Abcd1234!@#$')) 'Password with symbols should be rejected'
+    Assert-True (-not (Test-ValidRustDeskPassword -Password 'Abcd-1234-Efgh')) 'Password with hyphens should be rejected'
+    Assert-True (-not (Test-ValidRustDeskPassword -Password 'Abcd 1234 Efgh')) 'Password with spaces should be rejected'
+}
+
+Invoke-TestCase -Name 'pc.ps1 gui-pw show <unregistered-host> exits non-zero with error' -Body {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $outLines = & powershell -NoProfile -ExecutionPolicy Bypass -File $script:PcScript gui-pw show no-such-unregistered-host-xyz 2>&1
+        $exit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Assert-True ($exit -ne 0) 'Unregistered host should exit non-zero'
+    $text = (($outLines | ForEach-Object { $_.ToString() }) -join "`n")
+    Assert-True (-not [string]::IsNullOrWhiteSpace($text)) 'Error output should not be empty'
+    Assert-True ($text -match '(?i)(unknown|not found|no stored|no-such-unregistered-host-xyz)') "Unexpected error message: $text"
+}
+
 Write-Output ""
 Write-Output "Summary: Passed=$script:Passed Failed=$script:Failed"
 if ($script:Failed -gt 0) {

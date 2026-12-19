@@ -3,7 +3,7 @@ set -euo pipefail
 
 # PC Bridge Installer for Linux Mint (Xfce) / Ubuntu / Debian
 # Usage:
-#   ./install-bridge.sh [--peer-pubkey <path>] [--install-tailscale] [--skip-packages] [--lockdown-ssh] [--enable-ufw] [--no-sleep] [--allow-bridge-sudo] [--repair-rustdesk] [--hub-url <url>] [--report-only]
+#   ./install-bridge.sh [--peer-pubkey <path>] [--install-tailscale] [--skip-packages] [--lockdown-ssh] [--enable-ufw] [--no-sleep] [--allow-bridge-sudo] [--repair-rustdesk] [--rustdesk-password <pw>] [--hub-url <url>] [--report-only]
 
 PEER_PUBKEY=""
 INSTALL_TAILSCALE=0
@@ -13,6 +13,7 @@ ENABLE_UFW=0
 NO_SLEEP=0
 ALLOW_BRIDGE_SUDO=0
 REPAIR_RUSTDESK=0
+RUSTDESK_PASSWORD="${PC_BRIDGE_RUSTDESK_PASSWORD:-}"
 HUB_URL=""
 REPORT_ONLY=0
 
@@ -24,17 +25,18 @@ Usage:
   install-bridge.sh [options]
 
 Options:
-  --peer-pubkey <path>  Append peer SSH public key to ~/.ssh/authorized_keys
-  --install-tailscale   Install Tailscale (not installed by default; LAN-only hub mode)
-  --skip-packages       Skip optional package installation (RustDesk and Tailscale)
-  --lockdown-ssh        Set PasswordAuthentication no in 99-pc-bridge.conf
-  --enable-ufw          Add LAN/Tailscale allow rules and enable ufw
-  --no-sleep            Disable sleep/suspend and lid-close suspend on AC power (battery settings untouched)
-  --allow-bridge-sudo   Install narrow NOPASSWD sudoers rules (/etc/sudoers.d/99-pc-bridge) for bridge maintenance
-  --repair-rustdesk     Only repair RustDesk Direct IP (root+user RustDesk2.toml), UFW ports, restart, and verify TCP 21118
-  --hub-url <url>       Hub dashboard base URL (e.g. http://192.0.2.10:8766); auto-POST node info to /api/enroll
-  --report-only         Skip Steps 1-9 and only collect/print node info (and POST to --hub-url if provided)
-  -h, --help            Show this help message
+  --peer-pubkey <path>      Append peer SSH public key to ~/.ssh/authorized_keys
+  --install-tailscale       Install Tailscale (not installed by default; LAN-only hub mode)
+  --skip-packages           Skip optional package installation (RustDesk and Tailscale)
+  --lockdown-ssh            Set PasswordAuthentication no in 99-pc-bridge.conf
+  --enable-ufw              Add LAN/Tailscale allow rules and enable ufw
+  --no-sleep                Disable sleep/suspend and lid-close suspend on AC power (battery settings untouched)
+  --allow-bridge-sudo       Install narrow NOPASSWD sudoers rules (/etc/sudoers.d/99-pc-bridge) for bridge maintenance
+  --repair-rustdesk         Only repair RustDesk Direct IP (root+user RustDesk2.toml), UFW ports, restart, and verify TCP 21118
+  --rustdesk-password <pw>  Set RustDesk permanent password (12-64 ASCII alphanumeric; env: PC_BRIDGE_RUSTDESK_PASSWORD)
+  --hub-url <url>           Hub dashboard base URL (e.g. http://192.0.2.10:8766); auto-POST node info to /api/enroll
+  --report-only             Skip Steps 1-9 and only collect/print node info (and POST to --hub-url if provided)
+  -h, --help                Show this help message
 EOF
 }
 
@@ -76,6 +78,14 @@ while [[ $# -gt 0 ]]; do
             REPAIR_RUSTDESK=1
             shift
             ;;
+        --rustdesk-password)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --rustdesk-password requires a password value." >&2
+                exit 1
+            fi
+            RUSTDESK_PASSWORD="$2"
+            shift 2
+            ;;
         --hub-url)
             if [[ $# -lt 2 ]]; then
                 echo "ERROR: --hub-url requires a URL." >&2
@@ -99,6 +109,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$RUSTDESK_PASSWORD" && ! "$RUSTDESK_PASSWORD" =~ ^[A-Za-z0-9]{12,64}$ ]]; then
+    echo "ERROR: RustDesk password must match ^[A-Za-z0-9]{12,64}$ (12-64 ASCII alphanumeric characters)." >&2
+    exit 1
+fi
 
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
@@ -228,24 +243,61 @@ configure_and_verify_rustdesk() {
     local user_cfg="$HOME/.config/rustdesk/RustDesk2.toml"
 
     # Stop service BEFORE editing so 'sync config from root' cannot overwrite our changes.
+    # Ignore SIGTERM briefly because rustdesk.service ExecStop runs `pkill -f "rustdesk --"`,
+    # which matches CLI invocations like `--repair-rustdesk --allow-bridge-sudo`.
     if systemctl is-active --quiet rustdesk 2>/dev/null; then
         log_info "Stopping rustdesk service before updating configs..."
+        trap '' TERM
         sudo systemctl stop rustdesk || log_warn "Could not stop rustdesk service cleanly."
         sleep 1
+        trap - TERM
     fi
 
     upsert_rustdesk_option "$root_cfg" "direct-server" "Y" 1
     upsert_rustdesk_option "$root_cfg" "direct-access-port" "21118" 1
-    log_ok "Updated $root_cfg (direct-server = 'Y', direct-access-port = '21118')."
+    upsert_rustdesk_option "$root_cfg" "verification-method" "use-both-passwords" 1
+    log_ok "Updated $root_cfg (direct-server = 'Y', direct-access-port = '21118', verification-method = 'use-both-passwords')."
 
     upsert_rustdesk_option "$user_cfg" "direct-server" "Y" 0
     upsert_rustdesk_option "$user_cfg" "direct-access-port" "21118" 0
-    log_ok "Updated $user_cfg (direct-server = 'Y', direct-access-port = '21118')."
+    upsert_rustdesk_option "$user_cfg" "verification-method" "use-both-passwords" 0
+    log_ok "Updated $user_cfg (direct-server = 'Y', direct-access-port = '21118', verification-method = 'use-both-passwords')."
 
     if ! sudo systemctl enable --now rustdesk 2>/dev/null; then
         log_warn "Could not enable/start rustdesk service automatically."
         if [[ "$strict" -eq 1 ]]; then return 1; fi
         return 0
+    fi
+
+    if [[ -n "$RUSTDESK_PASSWORD" ]]; then
+        if [[ ! "$RUSTDESK_PASSWORD" =~ ^[A-Za-z0-9]{12,64}$ ]]; then
+            echo "ERROR: RustDesk password must match ^[A-Za-z0-9]{12,64}$ (12-64 ASCII alphanumeric characters)." >&2
+            return 1
+        fi
+        # Wait for rustdesk service/IPC to finish starting before invoking --password
+        local pw_wait
+        for pw_wait in $(seq 1 12); do
+            if check_port_21118_listening; then
+                break
+            fi
+            sleep 1
+        done
+        sleep 1
+        if sudo rustdesk --password "$RUSTDESK_PASSWORD" >/dev/null 2>&1; then
+            log_ok "Configured RustDesk permanent password via CLI."
+            trap '' TERM
+            if ! sudo systemctl restart rustdesk 2>/dev/null; then
+                trap - TERM
+                log_warn "Could not restart rustdesk service after applying password."
+                if [[ "$strict" -eq 1 ]]; then return 1; fi
+            else
+                trap - TERM
+                log_ok "Restarted rustdesk service after applying password."
+            fi
+        else
+            log_warn "Failed to apply RustDesk permanent password via CLI."
+            if [[ "$strict" -eq 1 ]]; then return 1; fi
+        fi
     fi
 
     # Verify TCP 21118 is listening and direct-server persisted after service start
@@ -282,6 +334,151 @@ configure_and_verify_rustdesk() {
 
 install_bridge_sudoers() {
     local target_user="${USER:-$(id -un)}"
+    local wrapper_path="/usr/local/bin/pc-bridge-set-rustdesk-pw"
+    local tmp_wrapper
+    tmp_wrapper="$(mktemp /tmp/pc-bridge-set-rustdesk-pw.XXXXXX)"
+
+    cat > "$tmp_wrapper" <<'WRAPPER_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+IFS= read -r pw || true
+pw="${pw%$'\r'}"
+
+if [[ ! "$pw" =~ ^[A-Za-z0-9]{12,64}$ ]]; then
+    echo "ERROR: Invalid password format" >&2
+    exit 1
+fi
+
+upsert_opt() {
+    local cfg="$1"
+    local key="$2"
+    local val="$3"
+    local owner="$4"
+    local group="$5"
+    local tmp_in tmp_out
+    tmp_in="$(mktemp /tmp/rd-pw-in.XXXXXX)"
+    tmp_out="$(mktemp /tmp/rd-pw-out.XXXXXX)"
+
+    if [[ -f "$cfg" ]]; then
+        cat "$cfg" > "$tmp_in"
+    else
+        : > "$tmp_in"
+    fi
+
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$tmp_in"; then
+        awk -v k="$key" -v v="$val" '
+            $0 ~ "^[[:space:]]*" k "[[:space:]]*=" && !done {
+                print k " = '\''" v "'\''"
+                done=1
+                next
+            }
+            { print }
+        ' "$tmp_in" > "$tmp_out"
+    elif grep -qE '^[[:space:]]*\[options\][[:space:]]*$' "$tmp_in"; then
+        awk -v k="$key" -v v="$val" '
+            { print }
+            /^[[:space:]]*\[options\][[:space:]]*$/ && !done {
+                print k " = '\''" v "'\''"
+                done=1
+            }
+        ' "$tmp_in" > "$tmp_out"
+    else
+        cat "$tmp_in" > "$tmp_out"
+        if [[ -s "$tmp_out" ]]; then
+            printf '\n' >> "$tmp_out"
+        fi
+        printf "[options]\n%s = '%s'\n" "$key" "$val" >> "$tmp_out"
+    fi
+
+    local cfg_dir
+    cfg_dir="$(dirname "$cfg")"
+    mkdir -p "$cfg_dir"
+    if [[ "$owner" != "root" ]]; then
+        chown "$owner:$group" "$cfg_dir" 2>/dev/null || true
+    fi
+    install -m 600 -o "$owner" -g "$group" "$tmp_out" "$cfg"
+    rm -f "$tmp_in" "$tmp_out"
+}
+
+trap '' TERM
+if systemctl is-active --quiet rustdesk 2>/dev/null; then
+    systemctl stop rustdesk >/dev/null 2>&1 || true
+    sleep 1
+fi
+
+root_cfg="/root/.config/rustdesk/RustDesk2.toml"
+upsert_opt "$root_cfg" "direct-server" "Y" "root" "root"
+upsert_opt "$root_cfg" "direct-access-port" "21118" "root" "root"
+upsert_opt "$root_cfg" "verification-method" "use-both-passwords" "root" "root"
+
+if [[ $# -ge 1 && -n "${1:-}" ]]; then
+    target_usr="$1"
+    if [[ "$target_usr" =~ ^[a-z_][a-z0-9_-]*\$?$ ]]; then
+        user_home="$(getent passwd "$target_usr" | cut -d: -f6 || true)"
+        user_grp="$(id -gn "$target_usr" 2>/dev/null || echo "$target_usr")"
+        if [[ -n "$user_home" && -d "$user_home" ]]; then
+            user_cfg="${user_home}/.config/rustdesk/RustDesk2.toml"
+            upsert_opt "$user_cfg" "direct-server" "Y" "$target_usr" "$user_grp"
+            upsert_opt "$user_cfg" "direct-access-port" "21118" "$target_usr" "$user_grp"
+            upsert_opt "$user_cfg" "verification-method" "use-both-passwords" "$target_usr" "$user_grp"
+        fi
+    fi
+fi
+
+systemctl enable --now rustdesk >/dev/null 2>&1
+
+# Wait until RustDesk daemon/IPC is ready (TCP 21118 listening) before calling --password
+for _i in $(seq 1 15); do
+    if ss -tln 2>/dev/null | grep -qE '[:.]21118[[:space:]]'; then
+        break
+    fi
+    sleep 1
+done
+sleep 1
+
+pw_has_value() {
+    local f="$1"
+    [[ -f "$f" ]] && grep -qE "^[[:space:]]*password[[:space:]]*=[[:space:]]*'[^']+'" "$f" 2>/dev/null
+}
+
+pw_applied=0
+for _try in 1 2 3; do
+    pw_out="$(rustdesk --password "$pw" 2>&1 || true)"
+    sleep 1
+    if pw_has_value "/root/.config/rustdesk/RustDesk.toml"; then
+        pw_applied=1
+        break
+    fi
+    if [[ -n "${user_home:-}" ]] && pw_has_value "${user_home}/.config/rustdesk/RustDesk.toml"; then
+        pw_applied=1
+        break
+    fi
+    sleep 1
+done
+
+if [[ "$pw_applied" -ne 1 ]]; then
+    trap - TERM
+    echo "ERROR: rustdesk --password did not persist a password to RustDesk.toml (detail: ${pw_out:-none})" >&2
+    exit 1
+fi
+
+systemctl restart rustdesk >/dev/null 2>&1
+for _i in $(seq 1 10); do
+    if ss -tln 2>/dev/null | grep -qE '[:.]21118[[:space:]]'; then
+        break
+    fi
+    sleep 1
+done
+trap - TERM
+printf 'OK\n'
+exit 0
+WRAPPER_EOF
+
+    sudo install -m 755 -o root -g root "$tmp_wrapper" "$wrapper_path"
+    rm -f "$tmp_wrapper"
+    log_ok "Installed RustDesk password wrapper at $wrapper_path (root:root, 755)."
+
     local sudoers_file="/etc/sudoers.d/99-pc-bridge"
     local tmp_sudoers
     tmp_sudoers="$(mktemp /tmp/99-pc-bridge-sudoers.XXXXXX)"
@@ -290,7 +487,7 @@ install_bridge_sudoers() {
 # Managed by PC Bridge install-bridge.sh (--allow-bridge-sudo)
 # Narrow NOPASSWD rules for bridge maintenance only.
 Defaults:${target_user} !requiretty
-${target_user} ALL=(root) NOPASSWD: /usr/bin/systemctl start rustdesk, /usr/bin/systemctl stop rustdesk, /usr/bin/systemctl restart rustdesk, /usr/bin/systemctl enable --now rustdesk, /usr/bin/systemctl reload ssh, /usr/bin/systemctl reload sshd, /usr/bin/systemctl reload systemd-logind, /usr/sbin/ufw status, /usr/sbin/ufw status verbose, /usr/sbin/sshd -t
+${target_user} ALL=(root) NOPASSWD: /usr/bin/systemctl start rustdesk, /usr/bin/systemctl stop rustdesk, /usr/bin/systemctl restart rustdesk, /usr/bin/systemctl enable --now rustdesk, /usr/bin/systemctl reload ssh, /usr/bin/systemctl reload sshd, /usr/bin/systemctl reload systemd-logind, /usr/sbin/ufw status, /usr/sbin/ufw status verbose, /usr/sbin/sshd -t, /usr/local/bin/pc-bridge-set-rustdesk-pw, /usr/local/bin/pc-bridge-set-rustdesk-pw *
 EOF
 
     if command -v visudo >/dev/null 2>&1; then

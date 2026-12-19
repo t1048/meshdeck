@@ -28,9 +28,22 @@ description: 複数台の Windows + Linux（Linux Mint Xfce / Ubuntu 等）PC �
 | 相手指定・バックグラウンド実行 | `pc agent old-pc -Engine claude -Prompt "テストを実行して報告して" -Cwd C:\repo -Background` |
 | Antigravity Connect over SSH 起動（Linux ホスト向け） | `pc ide mint-box` / `pc ide mint-box /home/user/repo` |
 | 実行一覧 / 完了待ち / ログ確認 | `pc runs` / `pc wait <runId> -TimeoutSec 300` / `pc logs <runId>` |
-| GUI 接続（既定 RustDesk・21118 事前疎通確認付き、`-Rdp` で mstsc、`-Force` で強制起動） | `pc gui old-pc` / `pc gui old-pc -Rdp` |
+| GUI 接続（既定 RustDesk・21118 事前疎通確認＋固定 PW 自動ログイン、`-Rdp` で mstsc、`-Force` で強制起動、`-NoAutoProvision` で初回自動設定を抑止） | `pc gui old-pc` / `pc gui old-pc -NoAutoProvision` / `pc gui old-pc -Rdp` |
+| RustDesk 固定パスワード設定・更新（相手側へ設定しハブ側ストアへ保存） | `pc gui-pw setup <host> [-Rotate]` |
+| RustDesk 固定パスワード確認・クリップボードコピー | `pc gui-pw show <host> [-Copy]` |
+| RustDesk 固定パスワード設定状況一覧（パスワード本体は非表示） | `pc gui-pw list` |
 | 環境診断（SSH・RustDesk 直接 IP `TCP 21118`・FW・蓋閉じ電源設定） | `pc doctor` / `pc doctor linux-peer` |
 | Wake-on-LAN マジックパケット送信 | `pc wake old-pc` |
+
+## RustDesk 固定パスワード自動ログインと出先からの利用
+
+- **ハブ PC からの自動ログイン**:
+  - `pc gui-pw setup <host>` でランダムな 24 文字英数字の固定パスワードを生成し、対象 PC の RustDesk（`verification-method = 'use-both-passwords'`）へ自動適用して `bridge\state\rustdesk-passwords.json`（ACL 制限付き）に保存する。ローテーション時は `-Rotate` を付ける。
+  - `pc gui <host>` は保存済み固定パスワードを使って `rustdesk.exe --connect <addr> --password <pw>` で自動ログインする。未設定ホストへ接続した場合は自動で初回プロビジョニングを試みる（抑止したい場合は `-NoAutoProvision` を指定）。
+- **出先（スマホ等）からの利用手順**:
+  1. Tailscale 経由でスマホ等のブラウザから `PC Bridge Dashboard`（`http://<HUB_TAILSCALE_OR_LAN>:8766/`）を開き、トークン認証を行う。
+  2. 対象 PC カードまたは詳細ドロワーの **「PW コピー」** を押下し、認証付き `POST /api/hosts/rustdesk-password/reveal` で固定パスワードを取得・コピーする（ハブ PC 側で事前に「PW 設定」または `pc gui-pw setup <host>` が完了していること）。
+  3. スマホの RustDesk アプリで対象 PC の IP / Tailscale ホスト名へ接続し、コピーした固定パスワードを貼り付けてログインする。
 
 ## RustDesk 直接 IP 接続・蓋閉じ電源設定の修復
 

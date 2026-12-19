@@ -23,6 +23,10 @@
 .PARAMETER RepairRustDesk
     Only repair RustDesk Direct IP config (LocalService + user RustDesk2.toml),
     firewall rules (21118/tcp, 21118/udp, 21119/udp), restart service, and verify TCP 21118.
+
+.PARAMETER RustDeskPassword
+    Optional permanent RustDesk password (12-64 ASCII alphanumeric characters).
+    Falls back to environment variable PC_BRIDGE_RUSTDESK_PASSWORD when omitted.
 #>
 [CmdletBinding()]
 param(
@@ -37,7 +41,9 @@ param(
 
     [switch]$SkipTests,
 
-    [switch]$RepairRustDesk
+    [switch]$RepairRustDesk,
+
+    [string]$RustDeskPassword = ""
 )
 
 Set-StrictMode -Version Latest
@@ -139,7 +145,19 @@ function Configure-RustDeskFirewall {
 }
 
 function Repair-RustDeskDirectIp {
-    param([switch]$Strict)
+    param(
+        [switch]$Strict,
+        [string]$Password = ""
+    )
+    $effectivePassword = $Password
+    if ([string]::IsNullOrEmpty($effectivePassword) -and -not [string]::IsNullOrEmpty($env:PC_BRIDGE_RUSTDESK_PASSWORD)) {
+        $effectivePassword = $env:PC_BRIDGE_RUSTDESK_PASSWORD
+    }
+    if (-not [string]::IsNullOrEmpty($effectivePassword) -and ($effectivePassword -notmatch '^[A-Za-z0-9]{12,64}$')) {
+        Write-Host "ERROR: RustDesk password must match ^[A-Za-z0-9]{12,64}$ (12-64 ASCII alphanumeric characters)." -ForegroundColor Red
+        throw "Invalid RustDesk password format."
+    }
+
     $rustdeskExePath = "C:\Program Files\RustDesk\rustdesk.exe"
     if (-not (Test-Path -LiteralPath $rustdeskExePath)) {
         Write-Warn "RustDesk not found at $rustdeskExePath; skipping Direct IP configuration."
@@ -160,7 +178,8 @@ function Repair-RustDeskDirectIp {
         try {
             Set-RustDeskTomlOption -Path $cfg -Key "direct-server" -Value "Y"
             Set-RustDeskTomlOption -Path $cfg -Key "direct-access-port" -Value "21118"
-            Write-Ok "Updated $cfg (direct-server = 'Y', direct-access-port = '21118')."
+            Set-RustDeskTomlOption -Path $cfg -Key "verification-method" -Value "use-both-passwords"
+            Write-Ok "Updated $cfg (direct-server = 'Y', direct-access-port = '21118', verification-method = 'use-both-passwords')."
         } catch {
             Write-Warn "Could not update $cfg : $($_.Exception.Message)"
         }
@@ -178,6 +197,25 @@ function Repair-RustDeskDirectIp {
     } else {
         Write-Warn "RustDesk Windows service not found; run RustDesk installer as Administrator."
         return (-not $Strict)
+    }
+
+    if (-not [string]::IsNullOrEmpty($effectivePassword)) {
+        try {
+            Write-Info "Applying RustDesk permanent password via CLI..."
+            $pwProc = Start-Process -FilePath $rustdeskExePath -ArgumentList @("--password", $effectivePassword) -Wait -PassThru -WindowStyle Hidden
+            if ($pwProc.ExitCode -ne 0) {
+                Write-Warn "RustDesk password CLI returned exit code $($pwProc.ExitCode)."
+                if ($Strict) { return $false }
+            } else {
+                Write-Ok "Configured RustDesk permanent password via CLI."
+                Restart-Service -Name "RustDesk" -Force -ErrorAction Stop
+                Start-Sleep -Seconds 2
+                Write-Ok "Restarted RustDesk service after applying password."
+            }
+        } catch {
+            Write-Warn "Could not apply RustDesk permanent password: $($_.Exception.Message)"
+            if ($Strict) { return $false }
+        }
     }
 
     $portOk = $false
@@ -278,6 +316,19 @@ function Ensure-FirewallRule {
     }
 }
 
+# Validate RustDesk password early if provided via parameter or environment variable
+$effectiveRustDeskPassword = if (-not [string]::IsNullOrEmpty($RustDeskPassword)) {
+    $RustDeskPassword
+} elseif (-not [string]::IsNullOrEmpty($env:PC_BRIDGE_RUSTDESK_PASSWORD)) {
+    $env:PC_BRIDGE_RUSTDESK_PASSWORD
+} else {
+    ""
+}
+if (-not [string]::IsNullOrEmpty($effectiveRustDeskPassword) -and ($effectiveRustDeskPassword -notmatch '^[A-Za-z0-9]{12,64}$')) {
+    Write-Host "ERROR: RustDesk password must match ^[A-Za-z0-9]{12,64}$ (12-64 ASCII alphanumeric characters)." -ForegroundColor Red
+    exit 1
+}
+
 # Require Administrator elevation
 if (-not (Test-IsAdministrator)) {
     Write-Host "ERROR: Install-Bridge.ps1 must be run as Administrator." -ForegroundColor Red
@@ -289,7 +340,7 @@ $bridgeRoot = Split-Path -Parent $PSScriptRoot
 $hostsPath = Join-Path $bridgeRoot "config\hosts.json"
 if ($RepairRustDesk) {
     Write-Step "Repair mode: RustDesk Direct IP + Firewall + Verification"
-    $ok = Repair-RustDeskDirectIp -Strict
+    $ok = Repair-RustDeskDirectIp -Strict -Password $effectiveRustDeskPassword
     Configure-RustDeskFirewall
     if ($ok) {
         Write-Host ""
@@ -565,7 +616,7 @@ if ($SkipWinget) {
 
 # Always ensure RustDesk Direct IP access is enabled on Windows (service + user configs)
 Write-Step "Step 3b: Configuring RustDesk Direct IP Access (TCP 21118)"
-[void](Repair-RustDeskDirectIp)
+[void](Repair-RustDeskDirectIp -Password $effectiveRustDeskPassword)
 
 # ---------------------------------------------------------------------------
 # Step 4: Backup, update, and validate sshd_config

@@ -212,10 +212,17 @@ if ($runLocal) {
         }
 
         $usrRdCfg = Join-Path $env:APPDATA "RustDesk\config\RustDesk2.toml"
-        if ((Test-Path -LiteralPath $usrRdCfg) -and ((Get-Content -LiteralPath $usrRdCfg -Raw -ErrorAction SilentlyContinue) -match "(?m)^\s*direct-server\s*=\s*['""]Y['""]\s*$")) {
+        $usrRdRaw = if (Test-Path -LiteralPath $usrRdCfg) { Get-Content -LiteralPath $usrRdCfg -Raw -ErrorAction SilentlyContinue } else { "" }
+        if ($usrRdRaw -match "(?m)^\s*direct-server\s*=\s*['""]Y['""]\s*$") {
             Write-Pass "RustDesk user config" "direct-server = 'Y' present in $usrRdCfg"
         } else {
             Write-Fail "RustDesk user config" "direct-server = 'Y' missing in $usrRdCfg"
+        }
+
+        if ($usrRdRaw -match "(?m)^\s*verification-method\s*=\s*['""](use-both-passwords|use-permanent-password)['""]\s*$") {
+            Write-Pass "RustDesk verification-method" "verification-method = '$($matches[1])' in $usrRdCfg"
+        } else {
+            Write-Warn "RustDesk verification-method" "verification-method not set to use-both-passwords/use-permanent-password in $usrRdCfg (run Install-Bridge.ps1 -RepairRustDesk)"
         }
 
         $svcRdCfg = "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk2.toml"
@@ -232,6 +239,18 @@ if ($runLocal) {
             Write-Pass "Firewall RustDesk TCP 21118" "TwoPC-Bridge-RustDesk-TCP Enabled=True"
         } else {
             Write-Fail "Firewall RustDesk TCP 21118" "Rule missing or disabled (run Install-Bridge.ps1 -RepairRustDesk)"
+        }
+
+        $rdFwDirectUdp = Get-NetFirewallRule -Name "TwoPC-Bridge-RustDesk-DirectUDP" -ErrorAction SilentlyContinue
+        if ($null -ne $rdFwDirectUdp -and [string]$rdFwDirectUdp.Enabled -eq "True") {
+            $directUdpPortFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rdFwDirectUdp -ErrorAction SilentlyContinue
+            if ($null -ne $directUdpPortFilter -and [string]$directUdpPortFilter.LocalPort -eq "21118" -and [string]$directUdpPortFilter.Protocol -eq "UDP") {
+                Write-Pass "Firewall RustDesk Direct UDP 21118" "TwoPC-Bridge-RustDesk-DirectUDP LocalPort=21118/UDP"
+            } else {
+                Write-Warn "Firewall RustDesk Direct UDP 21118" "LocalPort=$(if ($directUdpPortFilter) { "$($directUdpPortFilter.LocalPort)/$($directUdpPortFilter.Protocol)" } else { 'unknown' }) (expected 21118/UDP; run Install-Bridge.ps1 -RepairRustDesk)"
+            }
+        } else {
+            Write-Warn "Firewall RustDesk Direct UDP 21118" "Rule TwoPC-Bridge-RustDesk-DirectUDP missing or disabled (run Install-Bridge.ps1 -RepairRustDesk)"
         }
 
         $rdFwUdp = Get-NetFirewallRule -Name "TwoPC-Bridge-RustDesk-UDP" -ErrorAction SilentlyContinue
@@ -307,6 +326,7 @@ if ($Peer) {
 
     # Detect peer platform from hosts.json
     $peerPlatform = "windows"
+    $peerHostId = $Peer -replace "-ts$", ""
     $hostsPath = Join-Path $bridgeRoot "config\hosts.json"
     if (Test-Path -LiteralPath $hostsPath) {
         try {
@@ -315,6 +335,7 @@ if ($Peer) {
             foreach ($prop in $hostsConfig.hosts.PSObject.Properties) {
                 $h = $prop.Value
                 if ($prop.Name -ieq $lookupId -or $h.hostname -ieq $Peer -or $h.lan -eq $Peer -or $h.tailscale -ieq $Peer) {
+                    $peerHostId = [string]$prop.Name
                     if ($h.PSObject.Properties["platform"] -and $h.platform) {
                         $peerPlatform = ([string]$h.platform).ToLowerInvariant()
                     }
@@ -480,6 +501,32 @@ echo "LOGIND=$(grep -h '^HandleLidSwitchExternalPower=' /etc/systemd/logind.conf
                 } else {
                     Write-Warn "Peer Linux power/lid ($Peer)" "AC=$acState, lid=$($kv['LID']), logind=$lidCfg (run install-bridge.sh --no-sleep)"
                 }
+            }
+        }
+
+        # 4c. Peer RustDesk permanent password state (bridge/state/rustdesk-passwords.json)
+        $rdPwStatePath = Join-Path $bridgeRoot "state\rustdesk-passwords.json"
+        if (-not (Test-Path -LiteralPath $rdPwStatePath)) {
+            Write-Warn "Peer RustDesk password ($peerHostId)" "State file not found: $rdPwStatePath (run 'pc gui-pw setup $peerHostId')"
+        } else {
+            try {
+                $rdPwJson = Get-Content -LiteralPath $rdPwStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $rdPwContainer = if ($null -ne $rdPwJson -and $null -ne $rdPwJson.PSObject.Properties["hosts"]) {
+                    $rdPwJson.hosts
+                } else {
+                    $rdPwJson
+                }
+                $rdPwProp = if ($null -ne $rdPwContainer) { $rdPwContainer.PSObject.Properties[$peerHostId] } else { $null }
+                $rdPwEntry = if ($null -ne $rdPwProp) { $rdPwProp.Value } else { $null }
+                $isProvisioned = ($null -ne $rdPwEntry -and $null -ne $rdPwEntry.PSObject.Properties["provisioned"] -and ([bool]$rdPwEntry.provisioned))
+                $hasPassword = ($null -ne $rdPwEntry -and $null -ne $rdPwEntry.PSObject.Properties["password"] -and (-not [string]::IsNullOrWhiteSpace([string]$rdPwEntry.password)))
+                if ($isProvisioned -and $hasPassword) {
+                    Write-Pass "Peer RustDesk password ($peerHostId)" "Provisioned in rustdesk-passwords.json"
+                } else {
+                    Write-Warn "Peer RustDesk password ($peerHostId)" "Not provisioned or empty password in rustdesk-passwords.json (run 'pc gui-pw setup $peerHostId')"
+                }
+            } catch {
+                Write-Warn "Peer RustDesk password ($peerHostId)" "Could not parse $rdPwStatePath ($($_.Exception.Message)); run 'pc gui-pw setup $peerHostId'"
             }
         }
 

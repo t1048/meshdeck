@@ -75,14 +75,14 @@ flowchart TD
 |   agy      OK   5H [██░░░░░░░░] 18%   Week [█░░░░░░░░░] 10%       |
 |   cursor   NOT_INSTALLED                                          |
 |-------------------------------------------------------------------|
-| [Remote IDE]  [GUI (RustDesk)]  [疎通確認]  [Wake]  [詳細 ⋯]      |
+| [Remote IDE]  [GUI (RustDesk)]  [疎通確認]  [Wake]  [詳細 ⋯]       |
 +-------------------------------------------------------------------+
 ```
 
 - **ボタンの表示ルール（迷わせない配慮）**:
   - `Remote IDE`: `platform === "linux"`（または `antigravityRemoteSsh === true`）かつローカル接続時のみ有効表示。
   - `Wake`: オフライン時（かつ MAC アドレス登録済み）に強調表示。オンライン時は補助扱い。
-  - `GUI`: Peer PC で表示（ローカル接続時のみ実行可）。
+  - `GUI`: Peer PC で表示（ローカル接続時のみ実行可。UI にはパスワード管理ボタンを出さず、押下時にバックエンドが裏で固定パスワードを自動設定・保存してそのまま自動ログイン起動する）。
   - `詳細 ⋯`: クリックでドロワーを開き、MAC / 公開鍵状態 / 逆方向 SSH 登録コマンド / `pc sh` コピー / 削除を表示。
 - カードグリッドの下に「最近のジョブ（最新 3 件のコンパクト表示 → すべて見る）」を配置。
 
@@ -118,7 +118,9 @@ flowchart TD
 | `POST /api/hosts/wake` | 要認証 | 指定ホストへ Wake-on-LAN パケット送信 | `pc.ps1 wake <id>` を実行（MAC 未登録時は 400） |
 | `POST /api/hosts/probe` | 要認証 | 指定ホストの LAN / Tailscale ポート 22 疎通を即時再確認 | `Test-TcpPortFast` を LAN / Tailscale それぞれ計測し応答時間（ms）と到達経路を返却 |
 | `POST /api/hosts/ide` | 要認証 + **ローカル限定** | Linux ホストを Antigravity Remote SSH で開く | `isLocal` チェック必須。`platform=linux` チェック後、`pc.ps1 ide <id> [remotePath]` を非同期起動 |
-| `POST /api/hosts/gui` | 要認証 + **ローカル限定** | 指定ホストへ GUI（RustDesk / RDP）接続 | `isLocal` チェック必須。`pc.ps1 gui <id> [-Rdp]` を非同期起動 |
+| `POST /api/hosts/gui` | 要認証 + **ローカル限定** | 指定ホストへ GUI（RustDesk / RDP）接続 | `isLocal` チェック必須。hub/ローカル自身は 400。RDP 指定時は `pc.ps1 gui <id> -Rdp` を起動。RustDesk 時は同期的に LAN → Tailscale の `TCP 21118` 事前疎通チェックを行い（未到達時は 502 と修復コマンド `pc gui-pw setup <id>` を返却、`force: true` でバイパス可）、`rustdesk-passwords.json` に保存済み固定パスワードが無い場合は裏で `pc.ps1 gui-pw setup <id>` を同期実行（60 秒タイムアウト）して自動生成・適用した上で `--connect <addr> --password <pw>` で自動ログイン起動する（自動設定失敗時は警告ログのみ記録し従来の `--connect <addr>` で起動継続）。レスポンスの `message` は `"GUI 接続を起動しました"` |
+| `POST /api/hosts/rustdesk-password/setup` | 要認証 + **ローカル限定** | 指定ホストの RustDesk 固定パスワードを設定・ローテーション（UI 非露出・バックエンド互換維持） | `isLocal` チェック必須。`pc.ps1 gui-pw setup <id> [-Rotate]` を同期実行し、対象 PC 側への反映と `bridge/state/rustdesk-passwords.json` への保存を行う |
+| `POST /api/hosts/rustdesk-password/reveal` | 要認証（**非ローカル許可**） | 保存済み RustDesk 固定パスワードを取得（UI 非露出・将来の出先利用/互換維持） | 認証（ローカルまたはトークン）必須だが `isLocal` 制限は課さず、Tailscale 経由のスマホ等からも利用可能。未登録ホスト・未設定時は 404。実行時は必ず接続元 IP と対象ホストを監査ログへ記録 |
 | `POST /api/runs/start` | 要認証 | 読み取り専用でエージェント委譲ジョブをバックグラウンド起動 | `-AllowWrite` は **絶対に付与しない**。`host` は `auto` または `hosts.json` 登録済み ID のみ、`engine` は `auto/claude/agy/cursor` のみ許可 |
 | `GET /api/runs/<runId>` | 要認証 | 指定 Run の `request.json` / `stdout.*` / `stderr.log` / `exit.txt` を返却 | `runId` は `^[A-Za-z0-9._-]+$` で検証（パストラバーサル防止）。各ファイル最大 128 KB で切り詰め返却 |
 
@@ -126,7 +128,7 @@ flowchart TD
 
 ## 5. セキュリティ・安全設計
 
-1. **ローカル限定 GUI/IDE 起動**: `/api/hosts/ide` と `/api/hosts/gui` は `Test-IsLocalhost` が `$true` の場合のみ実行可能とし、LAN 内の他端末からハブ PC 上に勝手にウィンドウを開かせない。
+1. **ローカル限定 GUI/IDE/PW 設定起動**: `/api/hosts/ide`・`/api/hosts/gui`・`/api/hosts/rustdesk-password/setup` は `Test-IsLocalhost` が `$true` の場合のみ実行可能とし、LAN 内の他端末からハブ PC 上のウィンドウ起動や固定パスワード書き換えを行わせない。一方、`/api/hosts/rustdesk-password/reveal` は出先（スマホ等）からの RustDesk 接続を想定しトークン認証付きで非ローカルから許可するが、全アクセスを監査ログに記録する。
 2. **読み取り専用エージェント固定**: ブラウザからのエージェント実行（`/api/runs/start`）は常に読み取り専用（`-AllowWrite` 不使用）とし、ファイル変更を伴う実行は CLI / エージェント確認フローに限定する。
 3. **コマンドインジェクション対策**: `pc.ps1` の呼び出しは `ProcessStartInfo` の引数配列または厳格バリデーション済み識別子＋一時ファイル/Base64 経由で渡し、未検証文字列をシェル展開しない。
 4. **登録待ちキューの承認分離**: 外部ノードからの `/api/enroll` は `pending-hosts.json` へのステージングのみ許可し、`hosts.json` の変更は認証済みユーザーによる承認（`/api/pending/approve`）を必須とする。
