@@ -372,6 +372,174 @@ function ConvertTo-HostId {
     return $s
 }
 
+$script:WarnedLegacyHubEndpoint = $false
+
+function ConvertTo-HubBaseUrl {
+    param(
+        [string]$Address,
+        [int]$Port
+    )
+    $a = ([string]$Address).Trim()
+    if ($a.Contains(':') -and -not $a.StartsWith('[')) {
+        $a = "[$a]"
+    }
+    return ('http://{0}:{1}' -f $a, $Port)
+}
+
+function New-HubEndpointResult {
+    param(
+        [string]$BaseUrl = '',
+        [string]$Token = '',
+        [string]$TokenKind = '',
+        [string]$HubId = '',
+        [string]$SelfId = '',
+        [string]$Source = '',
+        [int]$ExitCode = 0,
+        [string]$ErrorMessage = ''
+    )
+    return [PSCustomObject]@{
+        BaseUrl   = $BaseUrl
+        Token     = $Token
+        TokenKind = $TokenKind
+        HubId     = $HubId
+        SelfId    = $SelfId
+        Source    = $Source
+        ExitCode  = $ExitCode
+        Error     = $ErrorMessage
+    }
+}
+
+function Get-HubEndpoint {
+    # Spec 5.6: resolve the hub URL and token for `pc msg`.
+    #   1. env MESHDECK_HUB_URL + MESHDECK_MSG_TOKEN            -> Source 'env'
+    #   2. this host is the hub -> http://127.0.0.1:<port> + dashboard/token.txt (admin) -> 'hub-local'
+    #   3. state/hub-link.json: hubLan -> hubTailscale (first open TCP port), msgToken -> 'hub-link'
+    #   4. config/hosts.json hub entry: address only, no token  -> ExitCode 4 ('hosts')
+    #   5. nothing reachable / hub not configured                -> ExitCode 3
+    # Returns BaseUrl, Token, TokenKind ('admin'|'msg'), HubId, SelfId, Source; plus ExitCode (0 = ok,
+    # 3 = not configured / unreachable, 4 = no token) and Error (message when ExitCode -ne 0).
+    [CmdletBinding()]
+    param(
+        [string]$BridgeRoot = '',
+        [object]$Config = $null,
+        [string]$SelfHostId = '',
+        [int]$ProbeTimeoutMs = 1200,
+        [scriptblock]$ProbeScript = $null
+    )
+    if ([string]::IsNullOrWhiteSpace($BridgeRoot)) {
+        $BridgeRoot = Get-BridgeRoot
+    }
+    if ($null -eq $Config) {
+        $Config = Read-JsonFileOrNull -Path (Join-Path (Join-Path $BridgeRoot 'config') 'hosts.json')
+    }
+    $selfId = Resolve-SelfHostId -Explicit $SelfHostId -BridgeRoot $BridgeRoot -Config $Config
+
+    $hubInfo = $null
+    if ($null -ne $Config) {
+        $hubInfo = Get-HubHost -Config $Config
+    }
+    else {
+        $hubInfo = New-HubHostResult -Status 'none' -Message 'hub not configured (set "role":"hub" in config/hosts.json); hosts.json could not be read'
+    }
+    $hubOk = ($hubInfo.Status -eq 'ok' -or $hubInfo.Status -eq 'legacy')
+    if ($hubInfo.Status -eq 'legacy' -and -not $script:WarnedLegacyHubEndpoint) {
+        $script:WarnedLegacyHubEndpoint = $true
+        Write-Warning $hubInfo.Message
+    }
+
+    $linkPath = Join-Path (Join-Path $BridgeRoot 'state') 'hub-link.json'
+    $link = Read-JsonFileOrNull -Path $linkPath
+    $linkHubId = ''
+    if ($null -ne $link) {
+        $linkHubId = ([string](Get-ObjectPropertyValue -Object $link -Names @('hubId') -Default '')).Trim()
+    }
+    $hubId = ''
+    if ($hubOk) { $hubId = [string]$hubInfo.HubId }
+    if ([string]::IsNullOrWhiteSpace($hubId)) { $hubId = $linkHubId }
+
+    # 1. environment
+    $envUrl = [string]$env:MESHDECK_HUB_URL
+    $envToken = [string]$env:MESHDECK_MSG_TOKEN
+    if (-not [string]::IsNullOrWhiteSpace($envUrl) -and -not [string]::IsNullOrWhiteSpace($envToken)) {
+        $tok = $envToken.Trim()
+        $kind = 'admin'
+        if ($tok.StartsWith('msg_')) { $kind = 'msg' }
+        return (New-HubEndpointResult -BaseUrl ($envUrl.Trim().TrimEnd('/')) -Token $tok -TokenKind $kind -HubId $hubId -SelfId $selfId -Source 'env')
+    }
+
+    # 2. this host is the hub
+    if ($hubOk -and -not [string]::IsNullOrWhiteSpace($selfId) -and
+        [string]::Equals($selfId, [string]$hubInfo.HubId, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $port = Get-HubDashboardPort -Hub $hubInfo.Hub
+        $baseUrl = ConvertTo-HubBaseUrl -Address '127.0.0.1' -Port $port
+        $tokenPath = Join-Path (Join-Path $BridgeRoot 'dashboard') 'token.txt'
+        $adminToken = ''
+        if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
+            try { $adminToken = ([System.IO.File]::ReadAllText($tokenPath, [System.Text.Encoding]::UTF8)).Trim() } catch { $adminToken = '' }
+        }
+        if ([string]::IsNullOrWhiteSpace($adminToken)) {
+            return (New-HubEndpointResult -BaseUrl $baseUrl -TokenKind 'admin' -HubId $hubId -SelfId $selfId -Source 'hub-local' -ExitCode 3 -ErrorMessage ("admin token not found: $tokenPath (start the dashboard on this hub first)"))
+        }
+        return (New-HubEndpointResult -BaseUrl $baseUrl -Token $adminToken -TokenKind 'admin' -HubId $hubId -SelfId $selfId -Source 'hub-local')
+    }
+
+    # 3. state/hub-link.json
+    if ($null -ne $link) {
+        $port = 0
+        $portRaw = Get-ObjectPropertyValue -Object $link -Names @('dashboardPort') -Default $null
+        if ($null -ne $portRaw -and -not ($portRaw -is [bool]) -and ([string]$portRaw).Trim() -match '^\d{1,5}$') {
+            $port = [int](([string]$portRaw).Trim())
+        }
+        if ($port -lt 1 -or $port -gt 65535) {
+            $port = 8766
+            if ($hubOk) { $port = Get-HubDashboardPort -Hub $hubInfo.Hub }
+        }
+        $linkToken = ([string](Get-ObjectPropertyValue -Object $link -Names @('msgToken') -Default '')).Trim()
+        $addrs = @()
+        foreach ($name in @('hubLan', 'hubTailscale')) {
+            $a = ([string](Get-ObjectPropertyValue -Object $link -Names @($name) -Default '')).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($a) -and $addrs -notcontains $a) { $addrs += $a }
+        }
+        if ([string]::IsNullOrWhiteSpace($linkToken)) {
+            $firstUrl = ''
+            if ($addrs.Count -gt 0) { $firstUrl = ConvertTo-HubBaseUrl -Address $addrs[0] -Port $port }
+            return (New-HubEndpointResult -BaseUrl $firstUrl -HubId $hubId -SelfId $selfId -Source 'hub-link' -ExitCode 4 -ErrorMessage ("no msgToken in $linkPath; run 'pc msg login <hubUrl> <msgToken>' or reissue the message token on the hub"))
+        }
+        foreach ($a in $addrs) {
+            if (Invoke-HostProbe -Address $a -Port $port -TimeoutMs $ProbeTimeoutMs -ProbeScript $ProbeScript) {
+                return (New-HubEndpointResult -BaseUrl (ConvertTo-HubBaseUrl -Address $a -Port $port) -Token $linkToken -TokenKind 'msg' -HubId $hubId -SelfId $selfId -Source 'hub-link')
+            }
+        }
+        $tried = ($addrs | ForEach-Object { "${_}:$port" }) -join ', '
+        if ([string]::IsNullOrWhiteSpace($tried)) { $tried = '(no hubLan/hubTailscale in hub-link.json)' }
+        return (New-HubEndpointResult -HubId $hubId -SelfId $selfId -Source 'hub-link' -ExitCode 3 -ErrorMessage ("hub unreachable: $tried"))
+    }
+
+    # 4. config/hosts.json (no token available)
+    if (-not $hubOk) {
+        $msg = [string]$hubInfo.Message
+        if ([string]::IsNullOrWhiteSpace($msg)) { $msg = 'hub not configured (set "role":"hub" in config/hosts.json)' }
+        return (New-HubEndpointResult -SelfId $selfId -ExitCode 3 -ErrorMessage $msg)
+    }
+    $hub = $hubInfo.Hub
+    $port = Get-HubDashboardPort -Hub $hub
+    $addrs = @()
+    foreach ($a in @([string]$hub.LanIp, [string]$hub.TailscaleHost, [string]$hub.TailscaleIp)) {
+        $t = ([string]$a).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($t) -and $addrs -notcontains $t) { $addrs += $t }
+    }
+    foreach ($a in $addrs) {
+        if (Invoke-HostProbe -Address $a -Port $port -TimeoutMs $ProbeTimeoutMs -ProbeScript $ProbeScript) {
+            $url = ConvertTo-HubBaseUrl -Address $a -Port $port
+            return (New-HubEndpointResult -BaseUrl $url -HubId $hubId -SelfId $selfId -Source 'hosts' -ExitCode 4 -ErrorMessage ("no message token for this host; run 'pc msg login $url <msgToken>' or reissue the message token on the hub"))
+        }
+    }
+    # 5. unreachable
+    $tried = ($addrs | ForEach-Object { "${_}:$port" }) -join ', '
+    if ([string]::IsNullOrWhiteSpace($tried)) { $tried = "(hub '$hubId' has no lan/tailscale address in hosts.json)" }
+    return (New-HubEndpointResult -HubId $hubId -SelfId $selfId -Source 'hosts' -ExitCode 3 -ErrorMessage ("hub unreachable: $tried; no message token either (run 'pc msg login <hubUrl> <msgToken>')"))
+}
+
 function Test-TcpPort {
     param(
         [Parameter(Mandatory = $true)]
@@ -1609,5 +1777,6 @@ Export-ModuleMember -Function @(
     'Get-HubDashboardPort',
     'Test-IsSelfHost',
     'Resolve-SelfHostId',
-    'ConvertTo-HostId'
+    'ConvertTo-HostId',
+    'Get-HubEndpoint'
 )

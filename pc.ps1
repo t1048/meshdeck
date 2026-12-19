@@ -317,6 +317,11 @@ Usage:
   pc gui-pw list
   pc doctor [host]
   pc wake <host>
+  pc msg send <to> <text> [-Kind chat] [-Meta <json>] [-MetaFile <path|->] [-TextFile <path|->]
+  pc msg inbox [-Since <n>] [-All] [-Everyone] [-Limit 100] [-Json]
+  pc msg wait [-Since <n>] [-Timeout 120] [-PollSec 2] [-Everyone] [-Json]
+  pc msg login <hubUrl> <msgToken> [-HostId <id>]
+  pc msg whoami
   pc help
 
 Examples:
@@ -336,6 +341,9 @@ Examples:
   pc gui-pw setup win-peer
   pc gui-pw list
   pc wake win-peer
+  pc msg send hub-pc "tests failed; continue?" -Kind question -MetaFile .\meta.json
+  pc msg wait -Timeout 600
+  pc msg inbox -All -Json
 "@
     Write-Output $helpText
 }
@@ -1999,6 +2007,814 @@ function Invoke-Wake {
     }
 }
 
+
+# ---------------------------------------------------------------------------
+# pc msg (spec docs/design/messaging.md 5.5 / 5.6)
+# Exit codes: 0 ok, 1 usage / invalid input / HTTP 400-class, 2 wait timed out,
+#             3 hub not configured / unreachable, 4 authentication error (401/403)
+# ---------------------------------------------------------------------------
+
+$script:MsgUsage = @"
+Usage:
+  pc msg send <to> <text> [-Kind chat] [-Meta '<json>'] [-MetaFile <path|->] [-TextFile <path|->]
+  pc msg inbox [-Since <n>] [-All] [-Everyone] [-Limit 100] [-Json]
+  pc msg wait [-Since <n>] [-Timeout 120] [-PollSec 2] [-Everyone] [-Json]
+  pc msg login <hubUrl> <msgToken> [-HostId <id>]
+  pc msg whoami
+"@
+
+$script:MsgKinds = @('chat', 'question', 'answer', 'done', 'manifest', 'status')
+$script:MsgRequestTimeoutMs = 35000
+
+# PowerShell 7 turns ISO-8601 strings into DateTime unless -DateKind String (7.5+) is given.
+$script:MsgJsonHasDateKind = (Get-Command -Name ConvertFrom-Json).Parameters.ContainsKey('DateKind')
+
+function ConvertFrom-MsgJson {
+    param([string]$Text)
+    if ($script:MsgJsonHasDateKind) {
+        return ($Text | ConvertFrom-Json -DateKind String)
+    }
+    return ($Text | ConvertFrom-Json)
+}
+
+function Format-MsgTs {
+    param([object]$Value)
+    if ($Value -is [DateTime]) {
+        return $Value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    return [string]$Value
+}
+
+function Write-MsgError {
+    param([string]$Message)
+    [Console]::Error.WriteLine("ERROR: $Message")
+}
+
+function Get-MsgStateDir {
+    return (Join-Path $script:BridgeRoot 'state')
+}
+
+function Read-StdinUtf8 {
+    $stream = [Console]::OpenStandardInput()
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        $stream.CopyTo($ms)
+        $bytes = $ms.ToArray()
+    }
+    finally {
+        $ms.Dispose()
+    }
+    $text = (New-Object System.Text.UTF8Encoding($false)).GetString($bytes)
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    return $text
+}
+
+function Read-MsgInputFile {
+    param([string]$Path)
+    if ($Path -eq '-') { return (Read-StdinUtf8) }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "file not found: $Path"
+    }
+    return [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path).ProviderPath, [System.Text.Encoding]::UTF8)
+}
+
+function Write-MsgStateFileAtomic {
+    # Write UTF-8 (no BOM) to a temp file in the same folder, then replace/move into place.
+    param(
+        [string]$Path,
+        [string]$Content
+    )
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) {
+        [void](New-Item -ItemType Directory -Path $dir -Force)
+    }
+    $tmp = Join-Path $dir ('.' + [System.IO.Path]::GetFileName($Path) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    [System.IO.File]::WriteAllText($tmp, $Content, (Get-Utf8NoBom))
+    try {
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            [System.IO.File]::Replace($tmp, $Path, [NullString]::Value)
+        }
+        else {
+            [System.IO.File]::Move($tmp, $Path)
+        }
+    }
+    catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    $onLinux = $false
+    $isLinuxVar = Get-Variable -Name 'IsLinux' -ErrorAction SilentlyContinue
+    if ($null -ne $isLinuxVar -and $isLinuxVar.Value) { $onLinux = $true }
+    if ($onLinux) {
+        try { & chmod 600 $Path } catch {}
+    }
+}
+
+function ConvertFrom-MsgArgs {
+    # Parses $Rest-style arguments. Option names are case-insensitive and may start with '-' or '--'.
+    # Only names listed in $ValueOptions / $SwitchOptions are options; anything else is positional.
+    param(
+        [string[]]$ArgsList,
+        [string[]]$ValueOptions = @(),
+        [string[]]$SwitchOptions = @()
+    )
+    $opts = @{}
+    $pos = @()
+    $endOfOptions = $false
+    $i = 0
+    while ($i -lt $ArgsList.Count) {
+        $tok = [string]$ArgsList[$i]
+        if (-not $endOfOptions -and $tok -eq '--') {
+            $endOfOptions = $true
+            $i++
+            continue
+        }
+        if (-not $endOfOptions -and $tok.Length -gt 1 -and $tok.StartsWith('-')) {
+            $name = $tok.TrimStart('-')
+            $inlineVal = $null
+            $colon = $name.IndexOf(':')
+            if ($colon -gt 0) {
+                $inlineVal = $name.Substring($colon + 1)
+                $name = $name.Substring(0, $colon)
+            }
+            $low = $name.ToLowerInvariant()
+            if ($ValueOptions -contains $low) {
+                if ($opts.ContainsKey($low)) { throw "option -$name given more than once" }
+                if ($null -ne $inlineVal) {
+                    $opts[$low] = $inlineVal
+                }
+                else {
+                    if ($i + 1 -ge $ArgsList.Count) { throw "option -$name requires a value" }
+                    $i++
+                    $opts[$low] = [string]$ArgsList[$i]
+                }
+                $i++
+                continue
+            }
+            if ($SwitchOptions -contains $low) {
+                $opts[$low] = $true
+                $i++
+                continue
+            }
+            if ($tok.StartsWith('-') -and $tok -match '^--?[A-Za-z][A-Za-z-]*$') {
+                throw "unknown option: $tok"
+            }
+        }
+        $pos += $tok
+        $i++
+    }
+    return [PSCustomObject]@{ Options = $opts; Positional = [string[]]@($pos) }
+}
+
+function ConvertTo-MsgInt {
+    param(
+        [string]$Value,
+        [string]$Name,
+        [long]$Min,
+        [long]$Max
+    )
+    $s = ([string]$Value).Trim()
+    if ($s -notmatch '^\d{1,10}$') { throw "-$Name must be an integer between $Min and $Max" }
+    $n = [long]$s
+    if ($n -lt $Min -or $n -gt $Max) { throw "-$Name must be an integer between $Min and $Max" }
+    return $n
+}
+
+function Get-MsgEndpointOrExit {
+    $ep = Get-HubEndpoint -BridgeRoot $script:BridgeRoot
+    if ($ep.ExitCode -ne 0) {
+        Write-MsgError $ep.Error
+        exit ([int]$ep.ExitCode)
+    }
+    return $ep
+}
+
+function Invoke-HubRequestOnce {
+    # One HTTP request. Returns Status (0 when no response was received), Body, Json, Transient, Error.
+    param(
+        [object]$Endpoint,
+        [string]$Method,
+        [string]$PathAndQuery,
+        [string]$Body = '',
+        [int]$TimeoutMs = 35000
+    )
+    $url = $Endpoint.BaseUrl.TrimEnd('/') + $PathAndQuery
+    $status = 0
+    $text = ''
+    $transient = $false
+    $err = ''
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.Method = $Method
+        $req.Proxy = $null
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.KeepAlive = $false
+        $req.Accept = 'application/json'
+        $req.Headers.Add('X-MeshDeck-Token', $Endpoint.Token)
+        if (-not [string]::IsNullOrEmpty($Body)) {
+            $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Body)
+            $req.ContentType = 'application/json'
+            $req.ContentLength = $bytes.Length
+            $rs = $req.GetRequestStream()
+            try { $rs.Write($bytes, 0, $bytes.Length) } finally { $rs.Dispose() }
+        }
+        $resp = $req.GetResponse()
+        try {
+            $status = [int]$resp.StatusCode
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            try { $text = $sr.ReadToEnd() } finally { $sr.Dispose() }
+        }
+        finally {
+            $resp.Close()
+        }
+    }
+    catch {
+        $ex = $_.Exception
+        while ($null -ne $ex -and -not ($ex -is [System.Net.WebException]) -and $null -ne $ex.InnerException) {
+            $ex = $ex.InnerException
+        }
+        if ($ex -is [System.Net.WebException] -and $null -ne $ex.Response) {
+            $resp = $ex.Response
+            try {
+                $status = [int]$resp.StatusCode
+                $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                try { $text = $sr.ReadToEnd() } finally { $sr.Dispose() }
+            }
+            catch {
+                $text = ''
+            }
+            finally {
+                $resp.Close()
+            }
+        }
+        else {
+            $transient = $true
+            $err = $_.Exception.Message
+        }
+    }
+    $json = $null
+    if (-not [string]::IsNullOrWhiteSpace($text)) {
+        try { $json = ConvertFrom-MsgJson -Text $text } catch { $json = $null }
+    }
+    if ($status -ge 500) { $transient = $true }
+    return [PSCustomObject]@{
+        Status    = $status
+        Body      = $text
+        Json      = $json
+        Transient = $transient
+        Error     = $err
+        Url       = $url
+    }
+}
+
+function Get-HubErrorText {
+    param([object]$Result)
+    if ($Result.Status -eq 0) {
+        return ("hub unreachable ({0}): {1}" -f $Result.Url, $Result.Error)
+    }
+    $code = ''
+    $message = ''
+    if ($null -ne $Result.Json) {
+        $code = [string](Get-ObjectPropertyValueLocal -Object $Result.Json -Name 'error')
+        $message = [string](Get-ObjectPropertyValueLocal -Object $Result.Json -Name 'message')
+    }
+    $s = "HTTP $($Result.Status)"
+    if (-not [string]::IsNullOrWhiteSpace($code)) { $s += " $code" }
+    if (-not [string]::IsNullOrWhiteSpace($message)) { $s += ": $message" }
+    elseif ([string]::IsNullOrWhiteSpace($code) -and -not [string]::IsNullOrWhiteSpace($Result.Body)) {
+        $b = $Result.Body.Trim()
+        if ($b.Length -gt 200) { $b = $b.Substring(0, 200) + '...' }
+        $s += ": $b"
+    }
+    return $s
+}
+
+function Get-ObjectPropertyValueLocal {
+    param(
+        [object]$Object,
+        [string]$Name
+    )
+    if ($null -eq $Object) { return $null }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+function Get-HubResultExitCode {
+    # Maps a final (non-2xx) result to the pc msg exit code.
+    param([object]$Result)
+    if ($Result.Status -eq 401 -or $Result.Status -eq 403) { return 4 }
+    if ($Result.Status -ge 400 -and $Result.Status -lt 500) { return 1 }
+    return 3
+}
+
+function Invoke-HubRequestWithRetry {
+    # send / inbox: 35 s per request; a transient failure is retried once (U-07).
+    param(
+        [object]$Endpoint,
+        [string]$Method,
+        [string]$PathAndQuery,
+        [string]$Body = ''
+    )
+    $r = Invoke-HubRequestOnce -Endpoint $Endpoint -Method $Method -PathAndQuery $PathAndQuery -Body $Body -TimeoutMs $script:MsgRequestTimeoutMs
+    if ($r.Transient) {
+        Start-Sleep -Seconds 1
+        $r = Invoke-HubRequestOnce -Endpoint $Endpoint -Method $Method -PathAndQuery $PathAndQuery -Body $Body -TimeoutMs $script:MsgRequestTimeoutMs
+    }
+    return $r
+}
+
+function Get-MsgSeq {
+    param([object]$Message)
+    $v = Get-ObjectPropertyValueLocal -Object $Message -Name 'seq'
+    if ($null -eq $v) { return [long]0 }
+    try { return [long]$v } catch { return [long]0 }
+}
+
+function Get-HubMessagesAll {
+    # GET /api/messages from $Since, following more:true until everything is read.
+    # Returns Ok, Result (last HTTP result), LastSeq, Gap, Messages, MaxSeq.
+    param(
+        [object]$Endpoint,
+        [long]$Since,
+        [int]$Limit = 100,
+        [switch]$NoRetry,
+        [int]$TimeoutMs = 35000
+    )
+    $all = New-Object System.Collections.ArrayList
+    $cur = $Since
+    $lastSeq = [long]0
+    $gap = $false
+    $maxSeq = $Since
+    $first = $true
+    while ($true) {
+        $q = '/api/messages?since={0}&limit={1}' -f $cur, $Limit
+        if ($NoRetry) {
+            $r = Invoke-HubRequestOnce -Endpoint $Endpoint -Method 'GET' -PathAndQuery $q -TimeoutMs $TimeoutMs
+        }
+        else {
+            $r = Invoke-HubRequestWithRetry -Endpoint $Endpoint -Method 'GET' -PathAndQuery $q
+        }
+        if ($r.Status -lt 200 -or $r.Status -ge 300 -or $null -eq $r.Json) {
+            if ($r.Status -ge 200 -and $r.Status -lt 300) { $r.Status = 502; $r.Transient = $true; $r.Error = 'invalid JSON response' }
+            if ($first) {
+                return [PSCustomObject]@{ Ok = $false; Result = $r; LastSeq = $lastSeq; Gap = $gap; Messages = @(); MaxSeq = $maxSeq }
+            }
+            return [PSCustomObject]@{ Ok = $false; Result = $r; LastSeq = $lastSeq; Gap = $gap; Messages = @($all.ToArray()); MaxSeq = $maxSeq }
+        }
+        $first = $false
+        $ls = Get-ObjectPropertyValueLocal -Object $r.Json -Name 'lastSeq'
+        if ($null -ne $ls) { try { $lastSeq = [long]$ls } catch {} }
+        if ([bool](Get-ObjectPropertyValueLocal -Object $r.Json -Name 'gap')) { $gap = $true }
+        $batch = @()
+        $mm = Get-ObjectPropertyValueLocal -Object $r.Json -Name 'messages'
+        if ($null -ne $mm) { $batch = @($mm) }
+        $batchMax = $cur
+        foreach ($m in $batch) {
+            [void]$all.Add($m)
+            $s = Get-MsgSeq -Message $m
+            if ($s -gt $batchMax) { $batchMax = $s }
+        }
+        if ($batchMax -gt $maxSeq) { $maxSeq = $batchMax }
+        $more = [bool](Get-ObjectPropertyValueLocal -Object $r.Json -Name 'more')
+        if (-not $more -or $batch.Count -eq 0 -or $batchMax -le $cur) { break }
+        $cur = $batchMax
+    }
+    return [PSCustomObject]@{ Ok = $true; Result = $r; LastSeq = $lastSeq; Gap = $gap; Messages = @($all.ToArray()); MaxSeq = $maxSeq }
+}
+
+function Get-MsgCursorPath {
+    return (Join-Path (Get-MsgStateDir) 'msg-cursor.json')
+}
+
+function Read-MsgCursor {
+    # Returns lastSeq for the current hub; 0 when missing, broken, or written for another hub (M-9).
+    param([string]$HubId)
+    $obj = $null
+    $p = Get-MsgCursorPath
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+        try { $obj = (Read-Utf8File -Path $p) | ConvertFrom-Json } catch { $obj = $null }
+    }
+    if ($null -eq $obj) { return [long]0 }
+    $cHub = [string](Get-ObjectPropertyValueLocal -Object $obj -Name 'hubId')
+    if (-not [string]::Equals($cHub, [string]$HubId, [System.StringComparison]::OrdinalIgnoreCase)) { return [long]0 }
+    $v = Get-ObjectPropertyValueLocal -Object $obj -Name 'lastSeq'
+    if ($null -eq $v) { return [long]0 }
+    try {
+        $n = [long]$v
+        if ($n -lt 0) { return [long]0 }
+        return $n
+    }
+    catch { return [long]0 }
+}
+
+function Write-MsgCursor {
+    param(
+        [string]$HubId,
+        [long]$LastSeq
+    )
+    $obj = [ordered]@{ version = 1; hubId = [string]$HubId; lastSeq = $LastSeq }
+    Write-MsgStateFileAtomic -Path (Get-MsgCursorPath) -Content (($obj | ConvertTo-Json -Compress) + "`n")
+}
+
+function Test-MsgRelevantToSelf {
+    # m-17: to is self or 'all', or from is self.
+    param(
+        [object]$Message,
+        [string]$SelfId
+    )
+    $to = [string](Get-ObjectPropertyValueLocal -Object $Message -Name 'to')
+    $from = [string](Get-ObjectPropertyValueLocal -Object $Message -Name 'from')
+    if ([string]::Equals($to, 'all', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ([string]::Equals($to, $SelfId, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ([string]::Equals($from, $SelfId, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $false
+}
+
+function Select-MsgVisible {
+    # Hub-side default filter (m-17) applies only with the admin token; a message token is already
+    # filtered by the server.
+    param(
+        [object[]]$Messages,
+        [object]$Endpoint,
+        [bool]$Everyone
+    )
+    $list = @($Messages)
+    if ($Everyone -or $Endpoint.TokenKind -ne 'admin' -or [string]::IsNullOrWhiteSpace($Endpoint.SelfId)) {
+        return $list
+    }
+    return @($list | Where-Object { Test-MsgRelevantToSelf -Message $_ -SelfId $Endpoint.SelfId })
+}
+
+function Write-MsgList {
+    param(
+        [object[]]$Messages,
+        [string]$SelfId,
+        [bool]$Json
+    )
+    $list = @($Messages)
+    if ($Json) {
+        if ($list.Count -eq 0) {
+            Write-Output '[]'
+        }
+        else {
+            Write-Output (ConvertTo-Json -InputObject $list -Depth 12)
+        }
+        return
+    }
+    foreach ($m in $list) {
+        $from = [string](Get-ObjectPropertyValueLocal -Object $m -Name 'from')
+        $text = [string](Get-ObjectPropertyValueLocal -Object $m -Name 'text')
+        $firstLine = ($text -split "`r?`n", 2)[0]
+        $line = '#{0} {1} {2} -> {3} [{4}] {5}' -f (Get-MsgSeq -Message $m), (Format-MsgTs -Value (Get-ObjectPropertyValueLocal -Object $m -Name 'ts')), $from, [string](Get-ObjectPropertyValueLocal -Object $m -Name 'to'), [string](Get-ObjectPropertyValueLocal -Object $m -Name 'kind'), $firstLine
+        if (-not [string]::IsNullOrWhiteSpace($SelfId) -and [string]::Equals($from, $SelfId, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $line = '> ' + $line
+        }
+        Write-Output $line
+    }
+}
+
+function ConvertTo-MsgMetaJson {
+    # Returns the trimmed JSON text when it is a strict JSON object, otherwise $null.
+    # ConvertFrom-Json alone is lenient (accepts {a:1}, which is what cmd/PS 5.1 leave after dropping quotes),
+    # so the text is also checked with the strict DataContract JSON reader.
+    param([string]$Text)
+    $t = ([string]$Text).Trim()
+    if (-not $t.StartsWith('{')) { return $null }
+    try {
+        Add-Type -AssemblyName System.Runtime.Serialization -ErrorAction SilentlyContinue
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($t)
+        $reader = [System.Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader($bytes, [System.Xml.XmlDictionaryReaderQuotas]::Max)
+        try { while ($reader.Read()) { } } finally { $reader.Close() }
+        $parsed = $t | ConvertFrom-Json
+        if (-not ($parsed -is [System.Management.Automation.PSCustomObject])) { return $null }
+    }
+    catch {
+        return $null
+    }
+    return $t
+}
+
+function Invoke-MsgSend {
+    param([string[]]$ArgsList)
+    try {
+        $p = ConvertFrom-MsgArgs -ArgsList $ArgsList -ValueOptions @('kind', 'meta', 'metafile', 'textfile')
+        $o = $p.Options
+        $pos = $p.Positional
+        if ($o.ContainsKey('meta') -and $o.ContainsKey('metafile')) { throw 'use either -Meta or -MetaFile, not both' }
+        if ($pos.Count -lt 1) { throw 'missing <to>' }
+        $to = $pos[0].Trim()
+        if ([string]::IsNullOrWhiteSpace($to)) { throw 'missing <to>' }
+        $text = $null
+        if ($o.ContainsKey('textfile')) {
+            if ($pos.Count -gt 1) { throw 'use either <text> or -TextFile, not both' }
+            $text = Read-MsgInputFile -Path $o['textfile']
+        }
+        else {
+            if ($pos.Count -lt 2) { throw 'missing <text> (or -TextFile <path>)' }
+            if ($pos.Count -gt 2) { throw ('too many arguments: ' + (($pos | Select-Object -Skip 2) -join ' ') + ' (quote the text)') }
+            $text = $pos[1]
+        }
+        if ([string]::IsNullOrEmpty($text)) { throw 'text is empty' }
+        $kind = 'chat'
+        if ($o.ContainsKey('kind')) { $kind = ([string]$o['kind']).Trim().ToLowerInvariant() }
+        if ($script:MsgKinds -notcontains $kind) { throw ("invalid -Kind '{0}' (allowed: {1})" -f $o['kind'], ($script:MsgKinds -join ', ')) }
+
+        $metaRaw = $null
+        if ($o.ContainsKey('meta')) {
+            $metaRaw = ConvertTo-MsgMetaJson -Text ([string]$o['meta'])
+            if ($null -eq $metaRaw) { throw '-Meta is not valid JSON (use -MetaFile to avoid shell quoting issues)' }
+        }
+        elseif ($o.ContainsKey('metafile')) {
+            $metaRaw = ConvertTo-MsgMetaJson -Text (Read-MsgInputFile -Path $o['metafile'])
+            if ($null -eq $metaRaw) { throw "-MetaFile does not contain a JSON object: $($o['metafile'])" }
+        }
+    }
+    catch {
+        Write-MsgError $_.Exception.Message
+        [Console]::Error.WriteLine($script:MsgUsage)
+        exit 1
+    }
+
+    $ep = Get-MsgEndpointOrExit
+    # The meta JSON text is embedded as-is (already validated as an object) so its contents reach the hub unchanged.
+    $bodyObj = [ordered]@{ to = $to; kind = $kind; text = $text }
+    $body = ConvertTo-Json -InputObject $bodyObj -Compress
+    if ($null -ne $metaRaw) {
+        $body = $body.Substring(0, $body.Length - 1) + ',"meta":' + $metaRaw + '}'
+    }
+    $r = Invoke-HubRequestWithRetry -Endpoint $ep -Method 'POST' -PathAndQuery '/api/messages' -Body $body
+    if ($r.Status -ge 200 -and $r.Status -lt 300) {
+        $m = Get-ObjectPropertyValueLocal -Object $r.Json -Name 'message'
+        if ($null -ne $m) {
+            Write-Output ('sent #{0} {1} -> {2} [{3}]' -f (Get-MsgSeq -Message $m), [string](Get-ObjectPropertyValueLocal -Object $m -Name 'from'), [string](Get-ObjectPropertyValueLocal -Object $m -Name 'to'), [string](Get-ObjectPropertyValueLocal -Object $m -Name 'kind'))
+        }
+        else {
+            Write-Output 'sent'
+        }
+        exit 0
+    }
+    Write-MsgError (Get-HubErrorText -Result $r)
+    exit (Get-HubResultExitCode -Result $r)
+}
+
+function Invoke-MsgInbox {
+    param([string[]]$ArgsList)
+    try {
+        $p = ConvertFrom-MsgArgs -ArgsList $ArgsList -ValueOptions @('since', 'limit') -SwitchOptions @('all', 'everyone', 'json')
+        if ($p.Positional.Count -gt 0) { throw ('unexpected argument: ' + $p.Positional[0]) }
+        $o = $p.Options
+        $since = $null
+        if ($o.ContainsKey('since')) { $since = ConvertTo-MsgInt -Value $o['since'] -Name 'Since' -Min 0 -Max 9999999999 }
+        $limit = 100
+        if ($o.ContainsKey('limit')) { $limit = [int](ConvertTo-MsgInt -Value $o['limit'] -Name 'Limit' -Min 1 -Max 500) }
+        if ($o.ContainsKey('all') -and $null -ne $since) { throw 'use either -All or -Since, not both' }
+    }
+    catch {
+        Write-MsgError $_.Exception.Message
+        [Console]::Error.WriteLine($script:MsgUsage)
+        exit 1
+    }
+    $everyone = $o.ContainsKey('everyone')
+    $json = $o.ContainsKey('json')
+    $ep = Get-MsgEndpointOrExit
+
+    $useCursor = ($null -eq $since -and -not $o.ContainsKey('all'))
+    $from = [long]0
+    if ($null -ne $since) { $from = [long]$since }
+    elseif ($useCursor) { $from = Read-MsgCursor -HubId $ep.HubId }
+
+    $res = Get-HubMessagesAll -Endpoint $ep -Since $from -Limit $limit
+    if ($res.Ok -and $useCursor -and $from -gt 0 -and $res.LastSeq -lt $from) {
+        # M-9: the hub's numbering went backwards; read again from 0.
+        [Console]::Error.WriteLine("WARNING: hub lastSeq ($($res.LastSeq)) is below the read position ($from); reading from 0")
+        $from = [long]0
+        $res = Get-HubMessagesAll -Endpoint $ep -Since 0 -Limit $limit
+    }
+    if (-not $res.Ok) {
+        Write-MsgError (Get-HubErrorText -Result $res.Result)
+        exit (Get-HubResultExitCode -Result $res.Result)
+    }
+    if ($res.Gap) {
+        [Console]::Error.WriteLine('WARNING: some older messages were rotated out on the hub (gap)')
+    }
+    $visible = Select-MsgVisible -Messages $res.Messages -Endpoint $ep -Everyone $everyone
+    Write-MsgList -Messages $visible -SelfId $ep.SelfId -Json $json
+    if ($useCursor) {
+        # m-17: the read position advances to the largest seq before filtering.
+        Write-MsgCursor -HubId $ep.HubId -LastSeq $res.MaxSeq
+    }
+    exit 0
+}
+
+function Invoke-MsgWait {
+    param([string[]]$ArgsList)
+    try {
+        $p = ConvertFrom-MsgArgs -ArgsList $ArgsList -ValueOptions @('since', 'timeout', 'pollsec') -SwitchOptions @('everyone', 'json')
+        if ($p.Positional.Count -gt 0) { throw ('unexpected argument: ' + $p.Positional[0]) }
+        $o = $p.Options
+        $since = $null
+        if ($o.ContainsKey('since')) { $since = ConvertTo-MsgInt -Value $o['since'] -Name 'Since' -Min 0 -Max 9999999999 }
+        $timeoutSec = 120
+        if ($o.ContainsKey('timeout')) { $timeoutSec = [int](ConvertTo-MsgInt -Value $o['timeout'] -Name 'Timeout' -Min 1 -Max 86400) }
+        $pollSec = 2
+        if ($o.ContainsKey('pollsec')) { $pollSec = [int](ConvertTo-MsgInt -Value $o['pollsec'] -Name 'PollSec' -Min 1 -Max 60) }
+    }
+    catch {
+        Write-MsgError $_.Exception.Message
+        [Console]::Error.WriteLine($script:MsgUsage)
+        exit 1
+    }
+    $everyone = $o.ContainsKey('everyone')
+    $json = $o.ContainsKey('json')
+    $ep = Get-MsgEndpointOrExit
+
+    $cursor = Read-MsgCursor -HubId $ep.HubId
+    $useCursor = ($null -eq $since)
+    $base = $cursor
+    if (-not $useCursor) { $base = [long]$since }
+    $deadline = [DateTime]::UtcNow.AddSeconds($timeoutSec)
+    $gotResponse = $false
+    $lastErr = $null
+
+    while ($true) {
+        $remainMs = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        if ($remainMs -le 0) { break }
+        $reqTimeout = [Math]::Max(1000, [Math]::Min($script:MsgRequestTimeoutMs, $remainMs))
+        $res = Get-HubMessagesAll -Endpoint $ep -Since $base -NoRetry -TimeoutMs $reqTimeout
+        if ($res.Ok) {
+            $gotResponse = $true
+            if ($useCursor -and $base -gt 0 -and $res.LastSeq -lt $base) {
+                # M-9: numbering went backwards on the hub; read again from 0.
+                [Console]::Error.WriteLine("WARNING: hub lastSeq ($($res.LastSeq)) is below the read position ($base); reading from 0")
+                $base = [long]0
+                $cursor = [long]0
+                continue
+            }
+            $visible = Select-MsgVisible -Messages $res.Messages -Endpoint $ep -Everyone $everyone
+            $fresh = @($visible | Where-Object {
+                    -not [string]::Equals([string](Get-ObjectPropertyValueLocal -Object $_ -Name 'from'), [string]$ep.SelfId, [System.StringComparison]::OrdinalIgnoreCase)
+                })
+            if ($fresh.Count -gt 0) {
+                Write-MsgList -Messages $fresh -SelfId $ep.SelfId -Json $json
+                if ($useCursor -or $base -le $cursor) {
+                    if ($res.MaxSeq -gt $cursor) { Write-MsgCursor -HubId $ep.HubId -LastSeq $res.MaxSeq }
+                }
+                exit 0
+            }
+            if ($res.MaxSeq -gt $base) { $base = $res.MaxSeq }
+        }
+        else {
+            $r = $res.Result
+            if (-not $r.Transient) {
+                Write-MsgError (Get-HubErrorText -Result $r)
+                exit (Get-HubResultExitCode -Result $r)
+            }
+            $lastErr = $r
+        }
+        $remainMs = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        if ($remainMs -le 0) { break }
+        Start-Sleep -Milliseconds ([Math]::Min($pollSec * 1000, $remainMs))
+    }
+    if (-not $gotResponse) {
+        if ($null -ne $lastErr) {
+            Write-MsgError (Get-HubErrorText -Result $lastErr)
+        }
+        else {
+            Write-MsgError "hub unreachable: $($ep.BaseUrl)"
+        }
+        exit 3
+    }
+    exit 2
+}
+
+function Invoke-MsgLogin {
+    param([string[]]$ArgsList)
+    try {
+        $p = ConvertFrom-MsgArgs -ArgsList $ArgsList -ValueOptions @('hostid')
+        $pos = $p.Positional
+        if ($pos.Count -ne 2) { throw 'usage: pc msg login <hubUrl> <msgToken> [-HostId <id>]' }
+        $url = $pos[0].Trim()
+        $token = $pos[1].Trim()
+        if ($url -notmatch '^http://[A-Za-z0-9.\-\[\]:]+/?$') { throw "invalid hub URL: $url (expected http://<host>[:<port>])" }
+        if ($token -cnotmatch '^msg_[A-Za-z0-9_-]{43}$') { throw 'invalid message token (expected msg_ followed by 43 base64url characters)' }
+        $hostId = ''
+        if ($p.Options.ContainsKey('hostid')) {
+            $hostId = ([string]$p.Options['hostid']).Trim()
+            if ($hostId -cnotmatch '^[a-z0-9][a-z0-9-]{1,31}$') { throw "invalid -HostId: $hostId" }
+        }
+        $hp = $url.Substring(7).TrimEnd('/')
+        $hostPart = $hp
+        $port = 80
+        if ($hp.StartsWith('[')) {
+            $close = $hp.IndexOf(']')
+            if ($close -lt 2) { throw "invalid hub URL: $url" }
+            $hostPart = $hp.Substring(1, $close - 1)
+            $restPart = $hp.Substring($close + 1)
+            if ($restPart.Length -gt 0) {
+                if ($restPart -notmatch '^:(\d{1,5})$') { throw "invalid hub URL: $url" }
+                $port = [int]$Matches[1]
+            }
+        }
+        else {
+            if (@($hp.ToCharArray() | Where-Object { $_ -eq ':' }).Count -gt 1 -or $hp.Contains('[') -or $hp.Contains(']')) { throw "invalid hub URL: $url" }
+            $colon = $hp.IndexOf(':')
+            if ($colon -ge 0) {
+                $hostPart = $hp.Substring(0, $colon)
+                $portText = $hp.Substring($colon + 1)
+                if ($portText -notmatch '^\d{1,5}$') { throw "invalid hub URL: $url" }
+                $port = [int]$portText
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($hostPart)) { throw "invalid hub URL: $url" }
+        if ($port -lt 1 -or $port -gt 65535) { throw "invalid port in hub URL: $url" }
+    }
+    catch {
+        Write-MsgError $_.Exception.Message
+        [Console]::Error.WriteLine($script:MsgUsage)
+        exit 1
+    }
+    if ([string]::IsNullOrWhiteSpace($hostId)) {
+        $hostId = Resolve-SelfHostId -BridgeRoot $script:BridgeRoot
+    }
+    $linkPath = Join-Path (Get-MsgStateDir) 'hub-link.json'
+    $obj = [ordered]@{
+        version       = 1
+        hostId        = [string]$hostId
+        hubId         = ''
+        hubLan        = $hostPart
+        hubTailscale  = ''
+        dashboardPort = $port
+        msgToken      = $token
+        issuedAt      = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    try {
+        Write-MsgStateFileAtomic -Path $linkPath -Content (($obj | ConvertTo-Json) + "`n")
+    }
+    catch {
+        Write-MsgError ("failed to write {0}: {1}" -f $linkPath, $_.Exception.Message)
+        exit 1
+    }
+    $hostShown = $hostId
+    if ([string]::IsNullOrWhiteSpace($hostShown)) { $hostShown = '(unknown; pass -HostId <id>)' }
+    Write-Output ("saved {0} (hub {1}, hostId {2})" -f $linkPath, ('http://{0}:{1}' -f $(if ($hostPart.Contains(':')) { "[$hostPart]" } else { $hostPart }), $port), $hostShown)
+    exit 0
+}
+
+function Invoke-MsgWhoami {
+    param([string[]]$ArgsList)
+    if (@($ArgsList).Count -gt 0) {
+        Write-MsgError ('unexpected argument: ' + $ArgsList[0])
+        [Console]::Error.WriteLine($script:MsgUsage)
+        exit 1
+    }
+    $ep = Get-HubEndpoint -BridgeRoot $script:BridgeRoot
+    $show = {
+        param([string]$v)
+        if ([string]::IsNullOrWhiteSpace($v)) { return '(unknown)' }
+        return $v
+    }
+    $kind = $ep.TokenKind
+    if ([string]::IsNullOrWhiteSpace($ep.Token)) { $kind = '(none)' }
+    Write-Output ("self:   {0}" -f (& $show $ep.SelfId))
+    Write-Output ("hub:    {0}" -f (& $show $ep.HubId))
+    Write-Output ("url:    {0}" -f (& $show $ep.BaseUrl))
+    Write-Output ("token:  {0}" -f $kind)
+    Write-Output ("source: {0}" -f (& $show $ep.Source))
+    if ($ep.ExitCode -ne 0) {
+        Write-MsgError $ep.Error
+        exit ([int]$ep.ExitCode)
+    }
+    exit 0
+}
+
+function Invoke-Msg {
+    param([string[]]$ArgsList)
+    $list = @($ArgsList)
+    if ($list.Count -lt 1) {
+        Write-MsgError 'missing subcommand'
+        [Console]::Error.WriteLine($script:MsgUsage)
+        exit 1
+    }
+    $sub = ([string]$list[0]).ToLowerInvariant()
+    $subArgs = [string[]]@()
+    if ($list.Count -gt 1) { $subArgs = [string[]]@($list[1..($list.Count - 1)]) }
+    switch ($sub) {
+        'send'   { Invoke-MsgSend -ArgsList $subArgs }
+        'inbox'  { Invoke-MsgInbox -ArgsList $subArgs }
+        'wait'   { Invoke-MsgWait -ArgsList $subArgs }
+        'login'  { Invoke-MsgLogin -ArgsList $subArgs }
+        'whoami' { Invoke-MsgWhoami -ArgsList $subArgs }
+        { $_ -in @('help', '-h', '--help') } { Write-Output $script:MsgUsage; exit 0 }
+        default {
+            Write-MsgError "unknown msg subcommand: $sub"
+            [Console]::Error.WriteLine($script:MsgUsage)
+            exit 1
+        }
+    }
+}
+
 try {
     switch ($Command.ToLowerInvariant()) {
         'status' { Invoke-Status }
@@ -2016,6 +2832,7 @@ try {
         'gui-pw' { Invoke-GuiPw -ArgsList $Rest }
         'doctor' { Invoke-Doctor -ArgsList $Rest }
         'wake'   { Invoke-Wake -ArgsList $Rest }
+        'msg'    { Invoke-Msg -ArgsList $Rest }
         'help'   { Show-Help; exit 0 }
         '-h'     { Show-Help; exit 0 }
         '--help' { Show-Help; exit 0 }
