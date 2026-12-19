@@ -50,6 +50,27 @@ function Get-ObjectPropertyValue {
     return $Default
 }
 
+$script:WarnedUnknownRoles = @{}
+
+function ConvertTo-NormalizedRole {
+    # Spec 1.1: role is trimmed and lower-cased; valid values are 'hub' and 'peer'.
+    # Missing/empty -> 'peer'. Unknown values -> 'peer' with a single warning per host/value.
+    param(
+        [object]$RoleValue,
+        [string]$HostKey = ''
+    )
+    if ($null -eq $RoleValue) { return 'peer' }
+    $role = ([string]$RoleValue).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($role)) { return 'peer' }
+    if ($role -eq 'hub' -or $role -eq 'peer') { return $role }
+    $warnKey = "$HostKey|$role"
+    if (-not $script:WarnedUnknownRoles.ContainsKey($warnKey)) {
+        $script:WarnedUnknownRoles[$warnKey] = $true
+        Write-Warning ("hosts.json: unknown role '{0}' for host '{1}'; treating as 'peer' (valid: hub, peer)" -f ([string]$RoleValue).Trim(), $HostKey)
+    }
+    return 'peer'
+}
+
 function Get-NormalizedHosts {
     param(
         [object]$Hosts
@@ -115,11 +136,7 @@ function Get-NormalizedHosts {
         if ([string]::IsNullOrWhiteSpace($platform) -or ($platform -ne 'windows' -and $platform -ne 'linux')) {
             $platform = 'windows'
         }
-        $roleRaw = [string](Get-ObjectPropertyValue -Object $val -Names @('role') -Default 'peer')
-        $role = $roleRaw.Trim()
-        if ([string]::IsNullOrWhiteSpace($role)) {
-            $role = 'peer'
-        }
+        $role = ConvertTo-NormalizedRole -RoleValue (Get-ObjectPropertyValue -Object $val -Names @('role') -Default $null) -HostKey $key
         $agRemoteRaw = Get-ObjectPropertyValue -Object $val -Names @('antigravityRemoteSsh', 'antigravity_remote_ssh') -Default $null
         $agRemote = ($platform -eq 'linux')
         if ($null -ne $agRemoteRaw) {
@@ -157,6 +174,202 @@ function Get-NormalizedHosts {
         }
     }
     return $entries
+}
+
+function New-HubHostResult {
+    param(
+        [string]$Status,
+        [object]$Hub = $null,
+        [string[]]$Candidates = @(),
+        [string]$Message = ''
+    )
+    $hubId = ''
+    if ($null -ne $Hub) { $hubId = [string]$Hub.Name }
+    return [PSCustomObject]@{
+        Status     = $Status
+        Hub        = $Hub
+        HubId      = $hubId
+        Candidates = [string[]]@($Candidates)
+        Message    = $Message
+    }
+}
+
+function Get-HubHost {
+    # Spec 1.2 / 1.3 (H1-H10). Returns Status ok|legacy|none|ambiguous.
+    [CmdletBinding()]
+    param(
+        [object]$Config = $null,
+        [switch]$Strict
+    )
+    $notConfiguredMsg = 'hub not configured (set "role":"hub" in config/hosts.json)'
+    $entries = @()
+    try {
+        if ($null -eq $Config) {
+            $Config = Get-BridgeHosts
+        }
+        $entries = @(Get-NormalizedHosts -Hosts $Config)
+    }
+    catch {
+        # H9: hosts.json missing or invalid JSON
+        if ($Strict) { throw }
+        return (New-HubHostResult -Status 'none' -Message ("$notConfiguredMsg; hosts.json could not be read: " + $_.Exception.Message))
+    }
+
+    $hubs = @($entries | Where-Object { $_.Role -eq 'hub' })
+    if ($hubs.Count -eq 1) {
+        # H1 / H6 / H7
+        return (New-HubHostResult -Status 'ok' -Hub $hubs[0] -Message ("hub is '{0}'" -f $hubs[0].Name))
+    }
+    if ($hubs.Count -gt 1) {
+        # H5
+        $ids = [string[]]@($hubs | ForEach-Object { [string]$_.Name })
+        $msg = 'multiple hosts have "role":"hub" in config/hosts.json: ' + ($ids -join ', ')
+        if ($Strict) { throw $msg }
+        return (New-HubHostResult -Status 'ambiguous' -Candidates $ids -Message $msg)
+    }
+
+    $legacyEntry = $null
+    foreach ($e in $entries) {
+        if ([string]::Equals([string]$e.Name, 'new-pc', [System.StringComparison]::Ordinal)) {
+            $legacyEntry = $e
+            break
+        }
+    }
+    if ($null -ne $legacyEntry) {
+        $rawRole = Get-ObjectPropertyValue -Object $legacyEntry.Raw -Names @('role') -Default $null
+        if ($null -eq $rawRole -or [string]::IsNullOrWhiteSpace([string]$rawRole)) {
+            # MIGRATION(legacy-hub-id): treat role-less 'new-pc' as the hub. Remove once hosts.json has role:"hub".
+            return (New-HubHostResult -Status 'legacy' -Hub $legacyEntry -Message "hub resolved by legacy id 'new-pc'; add `"role`":`"hub`"")
+        }
+    }
+
+    # H3 / H4 / H10
+    if ($Strict) { throw $notConfiguredMsg }
+    return (New-HubHostResult -Status 'none' -Message $notConfiguredMsg)
+}
+
+function Get-HubDashboardPort {
+    # Spec 1.2: Hub.Raw.dashboardPort (integer 1..65535), otherwise 8766.
+    param(
+        [object]$Hub
+    )
+    $defaultPort = 8766
+    if ($null -eq $Hub) { return $defaultPort }
+    $raw = Get-ObjectPropertyValue -Object $Hub -Names @('Raw') -Default $null
+    if ($null -eq $raw) { $raw = $Hub }
+    $val = Get-ObjectPropertyValue -Object $raw -Names @('dashboardPort') -Default $null
+    if ($null -eq $val -or $val -is [bool]) { return $defaultPort }
+    $s = ([string]$val).Trim()
+    if ($s -match '^\d{1,5}$') {
+        $n = [int]$s
+        if ($n -ge 1 -and $n -le 65535) { return $n }
+    }
+    return $defaultPort
+}
+
+function Read-JsonFileOrNull {
+    param(
+        [string]$Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        return ($raw | ConvertFrom-Json)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Resolve-SelfHostId {
+    # Spec 2.2: explicit -> state/hub-link.json -> state/self.json -> hosts.json hostname match -> ''
+    param(
+        [string]$Explicit = '',
+        [string]$BridgeRoot = '',
+        [object]$Config = $null
+    )
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) {
+        return $Explicit.Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($BridgeRoot)) {
+        $BridgeRoot = Get-BridgeRoot
+    }
+    $stateDir = Join-Path $BridgeRoot 'state'
+    foreach ($fileName in @('hub-link.json', 'self.json')) {
+        $obj = Read-JsonFileOrNull -Path (Join-Path $stateDir $fileName)
+        if ($null -eq $obj) { continue }
+        $id = [string](Get-ObjectPropertyValue -Object $obj -Names @('hostId') -Default '')
+        if (-not [string]::IsNullOrWhiteSpace($id)) {
+            return $id.Trim()
+        }
+    }
+    $comp = $env:COMPUTERNAME
+    if ([string]::IsNullOrWhiteSpace($comp)) { return '' }
+    if ($null -eq $Config) {
+        $Config = Read-JsonFileOrNull -Path (Join-Path (Join-Path $BridgeRoot 'config') 'hosts.json')
+    }
+    if ($null -eq $Config) { return '' }
+    try {
+        $entries = @(Get-NormalizedHosts -Hosts $Config)
+    }
+    catch {
+        return ''
+    }
+    foreach ($e in $entries) {
+        if ([string]::Equals([string]$e.Hostname, $comp, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return [string]$e.Name
+        }
+    }
+    return ''
+}
+
+function Test-IsSelfHost {
+    # Spec 2.2: Name equals SelfHostId (when non-empty) or Hostname equals this computer name (case-insensitive).
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$HostEntry,
+        [string]$SelfHostId = ''
+    )
+    $name = [string](Get-ObjectPropertyValue -Object $HostEntry -Names @('Name') -Default '')
+    $hostname = [string](Get-ObjectPropertyValue -Object $HostEntry -Names @('Hostname') -Default '')
+    if (-not [string]::IsNullOrWhiteSpace($SelfHostId) -and -not [string]::IsNullOrWhiteSpace($name)) {
+        if ([string]::Equals($name, $SelfHostId.Trim(), [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    $comp = $env:COMPUTERNAME
+    if (-not [string]::IsNullOrWhiteSpace($comp) -and -not [string]::IsNullOrWhiteSpace($hostname)) {
+        if ([string]::Equals($hostname, $comp, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function ConvertTo-HostId {
+    # Spec 2.3: lower -> [^a-z0-9-] to '-' -> squeeze '-' -> trim '-' -> cut 32 -> trim trailing '-'
+    # -> shorter than 2 chars: 'host-' + 6 random lower-case hex chars.
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Hostname
+    )
+    $s = $Hostname.ToLowerInvariant()
+    $s = $s -replace '[^a-z0-9-]', '-'
+    $s = $s -replace '-{2,}', '-'
+    $s = $s.Trim('-')
+    if ($s.Length -gt 32) { $s = $s.Substring(0, 32) }
+    $s = $s.TrimEnd('-')
+    if ($s.Length -lt 2) {
+        $bytes = New-Object byte[] 3
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $s = 'host-' + ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    }
+    return $s
 }
 
 function Test-TcpPort {
@@ -1391,5 +1604,10 @@ Export-ModuleMember -Function @(
     'Get-AllCapabilities',
     'Select-AgentTarget',
     'Build-AgentCommand',
-    'ConvertTo-EncodedPsCommand'
+    'ConvertTo-EncodedPsCommand',
+    'Get-HubHost',
+    'Get-HubDashboardPort',
+    'Test-IsSelfHost',
+    'Resolve-SelfHostId',
+    'ConvertTo-HostId'
 )
