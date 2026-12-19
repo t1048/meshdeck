@@ -1147,7 +1147,6 @@ function New-OfflineHostCapability {
         [string]$HostName,
         [string]$Note = 'host_unreachable'
     )
-    $offline = New-EngineCapability -Installed $false -State 'OFFLINE' -Note $Note
     return [PSCustomObject]@{
         host        = $HostName
         collectedAt = (Get-Date).ToUniversalTime().ToString('o')
@@ -1567,11 +1566,12 @@ function Select-AgentTarget {
             $note = [string](Get-ObjectPropertyValue -Object $eng -Names @('note') -Default '')
             $acct = [string](Get-ObjectPropertyValue -Object $eng -Names @('accountKey') -Default '')
 
+            # modelHint=lighter only applies when a capability record carries real Claude usage percentages.
+            # The built-in probes (Get-ClaudeCapability, Linux probe) do not query Claude quota and report
+            # note=quota_not_queried with null percentages, so for them the hint always stays 'default'.
             $modelHint = 'default'
-            if ($engName -eq 'claude') {
-                if (($null -ne $five -and $five -ge 95) -or ($null -ne $week -and $week -ge 95)) {
-                    $modelHint = 'lighter'
-                }
+            if ($engName -eq 'claude' -and (($null -ne $five -and $five -ge 95) -or ($null -ne $week -and $week -ge 95))) {
+                $modelHint = 'lighter'
             }
 
             $engPrio = 9
@@ -1681,9 +1681,15 @@ function Build-AgentCommand {
         [ValidateSet('default', 'lighter')]
         [string]$ModelHint = 'default',
         [ValidateSet('windows', 'linux')]
-        [string]$Platform = 'windows'
+        [string]$Platform = 'windows',
+        # Windows only: the generated script reads the prompt from its standard input (UTF-8, BOM tolerated)
+        # instead of embedding it. Callers must then write the prompt bytes to the process stdin. This keeps
+        # long prompts off the command line (cmd.exe 8191 / CreateProcess 32767 limits).
+        [switch]$PromptFromStdin
     )
     $promptB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Prompt))
+    $modelFlag = ''
+    if ($Engine -eq 'claude' -and $ModelHint -eq 'lighter') { $modelFlag = ' --model sonnet' }
 
     if ($Platform -eq 'linux') {
         $parts = @()
@@ -1707,8 +1713,6 @@ function Build-AgentCommand {
             'claude' {
                 $permMode = 'plan'
                 if ($AllowWrite) { $permMode = 'acceptEdits' }
-                $modelFlag = ''
-                if ($ModelHint -eq 'lighter') { $modelFlag = ' --model sonnet' }
                 $cmdCore = 'claude -p \"\$PROMPT\" --output-format json --permission-mode ' + $permMode + $modelFlag
             }
             'cursor' {
@@ -1725,7 +1729,17 @@ function Build-AgentCommand {
     $lines = @()
     $lines += "`$ErrorActionPreference = 'Stop'"
     $lines += "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"
-    $lines += "`$promptText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$promptB64'))"
+    if ($PromptFromStdin) {
+        $lines += "`$stdinBuf = New-Object System.IO.MemoryStream"
+        $lines += "[Console]::OpenStandardInput().CopyTo(`$stdinBuf)"
+        $lines += "`$stdinBytes = `$stdinBuf.ToArray()"
+        $lines += "`$stdinOff = 0"
+        $lines += "if (`$stdinBytes.Length -ge 3 -and `$stdinBytes[0] -eq 0xEF -and `$stdinBytes[1] -eq 0xBB -and `$stdinBytes[2] -eq 0xBF) { `$stdinOff = 3 }"
+        $lines += "`$promptText = [System.Text.Encoding]::UTF8.GetString(`$stdinBytes, `$stdinOff, `$stdinBytes.Length - `$stdinOff)"
+    }
+    else {
+        $lines += "`$promptText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$promptB64'))"
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($Cwd)) {
         $cwdB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Cwd))
@@ -1740,9 +1754,10 @@ function Build-AgentCommand {
         'claude' {
             $permMode = 'plan'
             if ($AllowWrite) { $permMode = 'acceptEdits' }
-            $modelFlag = ''
-            if ($ModelHint -eq 'lighter') { $modelFlag = ' --model sonnet' }
-            $lines += "& claude -p `$promptText --output-format json --permission-mode $permMode$modelFlag"
+            # claude -p reads the prompt from stdin when no prompt argument is given. Piping avoids
+            # Windows PowerShell 5.1 native-argument quoting, which corrupts prompts containing '"'.
+            $lines += "`$OutputEncoding = New-Object System.Text.UTF8Encoding(`$false)"
+            $lines += "`$promptText | & claude -p --output-format json --permission-mode $permMode$modelFlag"
         }
         'cursor' {
             $forceFlag = ''

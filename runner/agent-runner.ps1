@@ -1,7 +1,12 @@
 param(
     [switch]$InstallTask,
     [switch]$Once,
-    [int]$PollSec = 2
+    [int]$PollSec = 2,
+    # Default job time limit; a job JSON may override it with jobTimeoutSec (pc agent -UseRunner -TimeoutSec).
+    [int]$JobTimeoutSec = 3600,
+    # runner\done housekeeping: drop results older than this many days, and keep at most this many runs.
+    [int]$DoneRetentionDays = 7,
+    [int]$DoneMaxRuns = 200
 )
 
 Set-StrictMode -Version Latest
@@ -68,6 +73,51 @@ function Install-RunnerTask {
     }
 }
 
+function Stop-ProcessTree {
+    param([System.Diagnostics.Process]$Process)
+    try {
+        if ($Process.HasExited) { return }
+        $null = & taskkill.exe /PID $Process.Id /T /F 2>&1
+    }
+    catch {}
+    try { if (-not $Process.HasExited) { $Process.Kill() } } catch {}
+    try { [void]$Process.WaitForExit(5000) } catch {}
+}
+
+function Clear-RunnerDone {
+    # Deletes runner\done files older than DoneRetentionDays, then trims to the newest DoneMaxRuns runs.
+    param(
+        [string]$DoneDir = $script:DoneDir,
+        [int]$RetentionDays = $DoneRetentionDays,
+        [int]$MaxRuns = $DoneMaxRuns
+    )
+    if (-not (Test-Path -LiteralPath $DoneDir)) { return 0 }
+    $removed = 0
+    $files = @(Get-ChildItem -LiteralPath $DoneDir -File -ErrorAction SilentlyContinue)
+    $cutoff = (Get-Date).AddDays(-1 * [Math]::Max(0, $RetentionDays))
+    $groups = @{}
+    foreach ($f in $files) {
+        $id = ($f.Name -split '\.', 2)[0]
+        if (-not $groups.ContainsKey($id)) { $groups[$id] = New-Object System.Collections.Generic.List[System.IO.FileInfo] }
+        $groups[$id].Add($f)
+    }
+    $runs = @()
+    foreach ($id in $groups.Keys) {
+        $latest = ($groups[$id] | Measure-Object -Property LastWriteTime -Maximum).Maximum
+        $runs += [PSCustomObject]@{ Id = $id; Latest = $latest; Files = $groups[$id] }
+    }
+    $runs = @($runs | Sort-Object -Property Latest -Descending)
+    for ($i = 0; $i -lt $runs.Count; $i++) {
+        $run = $runs[$i]
+        if ($run.Latest -lt $cutoff -or ($MaxRuns -gt 0 -and $i -ge $MaxRuns)) {
+            foreach ($f in $run.Files) {
+                try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $removed++ } catch {}
+            }
+        }
+    }
+    return $removed
+}
+
 function Invoke-RunnerJob {
     param(
         [System.IO.FileInfo]$JobFile
@@ -108,7 +158,15 @@ function Invoke-RunnerJob {
             $modelHint = [string]$job.modelHint
         }
 
-        $agentScript = Build-AgentCommand -Engine $engine -Prompt $prompt -Cwd $cwd -AllowWrite:$allowWrite -ModelHint $modelHint
+        $timeoutSec = $JobTimeoutSec
+        if ($null -ne $job.PSObject.Properties['jobTimeoutSec']) {
+            $jt = 0
+            if ([int]::TryParse([string]$job.jobTimeoutSec, [ref]$jt) -and $jt -gt 0) { $timeoutSec = $jt }
+        }
+
+        # The prompt is fed on stdin (UTF-8, no BOM) so it never hits the command-line length limit.
+        $agentScript = Build-AgentCommand -Engine $engine -Prompt $prompt -Cwd $cwd -AllowWrite:$allowWrite -ModelHint $modelHint -PromptFromStdin
+        $promptBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($prompt)
         $agentB64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($agentScript))
 
         $psExe = 'powershell.exe'
@@ -122,6 +180,7 @@ function Invoke-RunnerJob {
         $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $agentB64"
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
@@ -133,10 +192,28 @@ function Invoke-RunnerJob {
             [void]$proc.Start()
             $outTask = $proc.StandardOutput.ReadToEndAsync()
             $errTask = $proc.StandardError.ReadToEndAsync()
-            $proc.WaitForExit()
-            $stdoutText = $outTask.GetAwaiter().GetResult()
-            $stderrText = $errTask.GetAwaiter().GetResult()
-            $exitCode = $proc.ExitCode
+            try {
+                $proc.StandardInput.BaseStream.Write($promptBytes, 0, $promptBytes.Length)
+                $proc.StandardInput.BaseStream.Flush()
+            }
+            catch {}
+            finally {
+                try { $proc.StandardInput.Close() } catch {}
+            }
+            if ($proc.WaitForExit($timeoutSec * 1000)) {
+                $proc.WaitForExit()
+                $stdoutText = $outTask.GetAwaiter().GetResult()
+                $stderrText = $errTask.GetAwaiter().GetResult()
+                $exitCode = $proc.ExitCode
+            }
+            else {
+                Stop-ProcessTree -Process $proc
+                # Grandchildren may still hold the pipes briefly; do not block forever on them.
+                if ($outTask.Wait(5000)) { $stdoutText = $outTask.Result }
+                if ($errTask.Wait(5000)) { $stderrText = $errTask.Result }
+                $stderrText = ([string]$stderrText).TrimEnd() + "`nrunner: job timed out after ${timeoutSec}s and was killed`n"
+                $exitCode = 124
+            }
         }
         finally {
             $proc.Dispose()
@@ -183,9 +260,18 @@ Import-Module $script:ModulePath -Force -DisableNameChecking | Out-Null
 
 if ($PollSec -lt 1) { $PollSec = 1 }
 
-Write-Output "agent-runner started (queue=$($script:QueueDir), poll=${PollSec}s, once=$Once)"
+Write-Output "agent-runner started (queue=$($script:QueueDir), poll=${PollSec}s, once=$Once, jobTimeout=${JobTimeoutSec}s, doneRetention=${DoneRetentionDays}d/${DoneMaxRuns} runs)"
 
+$lastCleanup = [datetime]::MinValue
 do {
+    if (((Get-Date) - $lastCleanup).TotalMinutes -ge 10) {
+        try {
+            $n = Clear-RunnerDone
+            if ($n -gt 0) { Write-Output "runner: removed $n old file(s) from $($script:DoneDir)" }
+        }
+        catch { Write-Warning "Runner done cleanup error: $($_.Exception.Message)" }
+        $lastCleanup = Get-Date
+    }
     try {
         $jobs = @(Get-ChildItem -LiteralPath $script:QueueDir -Filter '*.job.json' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name)
         foreach ($jobFile in $jobs) {

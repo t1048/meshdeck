@@ -79,6 +79,25 @@ function Split-RemoteSpec {
     }
 }
 
+function Write-ProcessStdinBytes {
+    # Feeds raw bytes (UTF-8 without BOM for prompts) to a started process and closes its stdin.
+    param(
+        [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
+        [byte[]]$Bytes
+    )
+    try {
+        $stream = $Process.StandardInput.BaseStream
+        if ($null -ne $Bytes -and $Bytes.Length -gt 0) {
+            $stream.Write($Bytes, 0, $Bytes.Length)
+            $stream.Flush()
+        }
+    }
+    catch {}
+    finally {
+        try { $Process.StandardInput.Close() } catch {}
+    }
+}
+
 function Invoke-SshScript {
     param(
         [Parameter(Mandatory = $true)]
@@ -86,7 +105,10 @@ function Invoke-SshScript {
         [Parameter(Mandatory = $true)]
         [string]$Script,
         [int]$ConnectTimeout = 8,
-        [int]$TimeoutMs = 120000
+        [int]$TimeoutMs = 120000,
+        # When set, these bytes are sent on the remote script's standard input (used for agent prompts,
+        # so the prompt never travels on the 8191-char cmd.exe command line of the Windows OpenSSH server).
+        [byte[]]$StdinBytes = $null
     )
     $encCmd = ConvertTo-EncodedPsCommand -Script $Script -Shell 'powershell'
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -94,6 +116,7 @@ function Invoke-SshScript {
     $psi.Arguments = "-o BatchMode=yes -o ConnectTimeout=$ConnectTimeout $Alias `"$encCmd`""
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = ($null -ne $StdinBytes)
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
@@ -105,6 +128,7 @@ function Invoke-SshScript {
         [void]$proc.Start()
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
+        if ($null -ne $StdinBytes) { Write-ProcessStdinBytes -Process $proc -Bytes $StdinBytes }
         $done = $proc.WaitForExit($TimeoutMs)
         if (-not $done) {
             try { $proc.Kill() } catch {}
@@ -249,7 +273,8 @@ function Invoke-LocalScript {
     param(
         [Parameter(Mandatory = $true)]
         [string]$Script,
-        [int]$TimeoutMs = 120000
+        [int]$TimeoutMs = 120000,
+        [byte[]]$StdinBytes = $null
     )
     $bytes = [System.Text.Encoding]::Unicode.GetBytes($Script)
     $b64 = [Convert]::ToBase64String($bytes)
@@ -258,6 +283,7 @@ function Invoke-LocalScript {
     $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $b64"
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = ($null -ne $StdinBytes)
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
@@ -269,6 +295,7 @@ function Invoke-LocalScript {
         [void]$proc.Start()
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
+        if ($null -ne $StdinBytes) { Write-ProcessStdinBytes -Process $proc -Bytes $StdinBytes }
         $done = $proc.WaitForExit($TimeoutMs)
         if (-not $done) {
             try { $proc.Kill() } catch {}
@@ -559,9 +586,273 @@ function Get-LocalPathStats {
     return [PSCustomObject]@{ kind = 'file'; count = 1; bytes = [int64]$it.Length; sha256 = $h }
 }
 
-function Quote-CmdArg {
-    param([string]$Value)
-    return '"' + ($Value -replace '"', '\"') + '"'
+function ConvertTo-WinArg {
+    # Quote a single argument for the Windows CommandLineToArgvW / MSVCRT rules (tar.exe, ssh.exe, node.exe ...).
+    # No cmd.exe is involved, so &, |, %VAR%, $(...) and ' are passed through literally.
+    param([AllowEmptyString()][AllowNull()][string]$Value)
+    if ($null -eq $Value) { $Value = '' }
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    $escaped = [regex]::Replace($Value, '(\\*)"', { param($m) ($m.Groups[1].Value * 2) + '\"' })
+    $escaped = [regex]::Replace($escaped, '(\\+)$', { param($m) $m.Groups[1].Value * 2 })
+    return '"' + $escaped + '"'
+}
+
+function Join-WinArgs {
+    param([string[]]$Values)
+    return ((@($Values) | ForEach-Object { ConvertTo-WinArg -Value $_ }) -join ' ')
+}
+
+function Assert-SafeSshAlias {
+    param([string]$Alias)
+    if ([string]::IsNullOrWhiteSpace($Alias) -or $Alias -notmatch '^[A-Za-z0-9._@][A-Za-z0-9._@-]*$') {
+        throw "Unsafe SSH alias: '$Alias'"
+    }
+}
+
+function ConvertTo-Utf8Base64 {
+    param([AllowEmptyString()][string]$Value)
+    return [Convert]::ToBase64String((Get-Utf8NoBom).GetBytes([string]$Value))
+}
+
+function Get-RemoteTarCommand {
+    # Builds the remote-side command for a tar stream. The remote path only travels as Base64 and is
+    # decoded on the remote host, so no shell (cmd.exe / bash) ever parses it.
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('windows', 'linux')][string]$Platform,
+        [Parameter(Mandatory = $true)][ValidateSet('extract', 'create')][string]$Mode,
+        [Parameter(Mandatory = $true)][string]$Dir,
+        [string]$Leaf = ''
+    )
+    if ([string]::IsNullOrEmpty($Leaf)) { $Leaf = '.' }
+    $dirB64 = ConvertTo-Utf8Base64 -Value $Dir
+    $leafB64 = ConvertTo-Utf8Base64 -Value $Leaf
+
+    if ($Platform -eq 'linux') {
+        $lines = @(
+            "D=`$(printf '%s' '$dirB64' | base64 -d; printf x); D=`${D%x}"
+        )
+        if ($Mode -eq 'extract') {
+            $lines += 'exec tar -xf - -C "$D"'
+        }
+        else {
+            $lines += "L=`$(printf '%s' '$leafB64' | base64 -d; printf x); L=`${L%x}"
+            $lines += 'case "$L" in -*) L="./$L" ;; esac'
+            $lines += 'exec tar -cf - -C "$D" "$L"'
+        }
+        $scriptB64 = ConvertTo-Utf8Base64 -Value (($lines -join "`n") + "`n")
+        return "bash -c 'eval `"`$(printf %s $scriptB64 | base64 -d)`"'"
+    }
+
+    $template = @'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+function Q([string]$v) {
+    if ($v.Length -gt 0 -and $v -notmatch '[\s"]') { return $v }
+    $v = [regex]::Replace($v, '(\\*)"', { param($m) ($m.Groups[1].Value * 2) + '\"' })
+    $v = [regex]::Replace($v, '(\\+)$', { param($m) $m.Groups[1].Value * 2 })
+    return '"' + $v + '"'
+}
+$d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__DIR_B64__'))
+$l = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__LEAF_B64__'))
+if ($l.StartsWith('-')) { $l = '.\' + $l }
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = 'tar.exe'
+$psi.UseShellExecute = $false
+if ('__MODE__' -eq 'extract') {
+    $psi.Arguments = '-xf - -C ' + (Q $d)
+    $psi.RedirectStandardInput = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $src = [Console]::OpenStandardInput()
+    $src.CopyTo($p.StandardInput.BaseStream, 65536)
+    $p.StandardInput.Close()
+}
+else {
+    $psi.Arguments = '-cf - -C ' + (Q $d) + ' ' + (Q $l)
+    $psi.RedirectStandardOutput = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $dst = [Console]::OpenStandardOutput()
+    $p.StandardOutput.BaseStream.CopyTo($dst, 65536)
+    $dst.Flush()
+}
+$p.WaitForExit()
+exit $p.ExitCode
+'@
+    $script = $template.Replace('__DIR_B64__', $dirB64).Replace('__LEAF_B64__', $leafB64).Replace('__MODE__', $Mode)
+    return (ConvertTo-EncodedPsCommand -Script $script -Shell 'powershell')
+}
+
+function Get-TarStreamPlan {
+    # Returns the two processes (producer | consumer) of a push or pull tar stream.
+    # Every argument is quoted with ConvertTo-WinArg; nothing is concatenated into a cmd.exe line.
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('push', 'pull')][string]$Direction,
+        [Parameter(Mandatory = $true)][string]$Alias,
+        [Parameter(Mandatory = $true)][ValidateSet('windows', 'linux')][string]$Platform,
+        [Parameter(Mandatory = $true)][string]$LocalDir,
+        [string]$LocalLeaf = '',
+        [Parameter(Mandatory = $true)][string]$RemoteDir,
+        [string]$RemoteLeaf = ''
+    )
+    Assert-SafeSshAlias -Alias $Alias
+    if ($Direction -eq 'push') {
+        $leaf = $LocalLeaf
+        if ([string]::IsNullOrEmpty($leaf)) { $leaf = '.' }
+        elseif ($leaf.StartsWith('-')) { $leaf = '.\' + $leaf }
+        $remoteCmd = Get-RemoteTarCommand -Platform $Platform -Mode 'extract' -Dir $RemoteDir
+        return [PSCustomObject]@{
+            RemoteCommand = $remoteCmd
+            Producer      = [PSCustomObject]@{ FileName = 'tar.exe'; Arguments = (Join-WinArgs @('-cf', '-', '-C', $LocalDir, $leaf)) }
+            Consumer      = [PSCustomObject]@{ FileName = 'ssh.exe'; Arguments = (Join-WinArgs @('-o', 'BatchMode=yes', $Alias, $remoteCmd)) }
+        }
+    }
+    $remoteCmd = Get-RemoteTarCommand -Platform $Platform -Mode 'create' -Dir $RemoteDir -Leaf $RemoteLeaf
+    return [PSCustomObject]@{
+        RemoteCommand = $remoteCmd
+        Producer      = [PSCustomObject]@{ FileName = 'ssh.exe'; Arguments = (Join-WinArgs @('-o', 'BatchMode=yes', $Alias, $remoteCmd)) }
+        Consumer      = [PSCustomObject]@{ FileName = 'tar.exe'; Arguments = (Join-WinArgs @('-xf', '-', '-C', $LocalDir)) }
+    }
+}
+
+function Invoke-StreamPipe {
+    # Runs "producer | consumer" with two System.Diagnostics.Process objects whose streams are copied directly.
+    param(
+        [Parameter(Mandatory = $true)][object]$Producer,
+        [Parameter(Mandatory = $true)][object]$Consumer
+    )
+    $cpsi = New-Object System.Diagnostics.ProcessStartInfo
+    $cpsi.FileName = $Consumer.FileName
+    $cpsi.Arguments = $Consumer.Arguments
+    $cpsi.UseShellExecute = $false
+    $cpsi.RedirectStandardInput = $true
+    $ppsi = New-Object System.Diagnostics.ProcessStartInfo
+    $ppsi.FileName = $Producer.FileName
+    $ppsi.Arguments = $Producer.Arguments
+    $ppsi.UseShellExecute = $false
+    $ppsi.RedirectStandardOutput = $true
+
+    $consumerProc = [System.Diagnostics.Process]::Start($cpsi)
+    $producerProc = $null
+    $copyError = ''
+    try {
+        $producerProc = [System.Diagnostics.Process]::Start($ppsi)
+        try {
+            $producerProc.StandardOutput.BaseStream.CopyTo($consumerProc.StandardInput.BaseStream, 65536)
+        }
+        catch {
+            $copyError = $_.Exception.Message
+        }
+        finally {
+            try { $consumerProc.StandardInput.Close() } catch {}
+        }
+        if (-not [string]::IsNullOrEmpty($copyError)) {
+            try { if (-not $producerProc.HasExited) { $producerProc.Kill() } } catch {}
+        }
+        $producerProc.WaitForExit()
+        $consumerProc.WaitForExit()
+        return [PSCustomObject]@{
+            ProducerExit = $producerProc.ExitCode
+            ConsumerExit = $consumerProc.ExitCode
+            CopyError    = $copyError
+            ExitCode     = $(if ($producerProc.ExitCode -ne 0) { $producerProc.ExitCode } elseif ($consumerProc.ExitCode -ne 0) { $consumerProc.ExitCode } elseif ($copyError) { 1 } else { 0 })
+        }
+    }
+    catch {
+        try { if (-not $consumerProc.HasExited) { $consumerProc.Kill() } } catch {}
+        throw
+    }
+    finally {
+        if ($null -ne $producerProc) { $producerProc.Dispose() }
+        $consumerProc.Dispose()
+    }
+}
+
+function Invoke-TarTransfer {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('push', 'pull')][string]$Direction,
+        [Parameter(Mandatory = $true)][string]$Alias,
+        [Parameter(Mandatory = $true)][string]$Platform,
+        [Parameter(Mandatory = $true)][string]$LocalDir,
+        [string]$LocalLeaf = '',
+        [Parameter(Mandatory = $true)][string]$RemoteDir,
+        [string]$RemoteLeaf = ''
+    )
+    $plan = Get-TarStreamPlan -Direction $Direction -Alias $Alias -Platform $Platform -LocalDir $LocalDir -LocalLeaf $LocalLeaf -RemoteDir $RemoteDir -RemoteLeaf $RemoteLeaf
+    $res = Invoke-StreamPipe -Producer $plan.Producer -Consumer $plan.Consumer
+    if ($res.ExitCode -ne 0) {
+        $detail = "producer=$($res.ProducerExit) consumer=$($res.ConsumerExit)"
+        if ($res.CopyError) { $detail += " copy=$($res.CopyError)" }
+        throw "tar stream $Direction failed ($detail)"
+    }
+}
+
+function Split-RemotePathParts {
+    param(
+        [Parameter(Mandatory = $true)][string]$Platform,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    if ($Platform -eq 'linux') { return (Split-PosixPath -Path $Path) }
+    $trimmed = $Path.TrimEnd('\', '/')
+    if ($trimmed.Length -eq 0) { $trimmed = $Path }
+    $idx = $trimmed.LastIndexOfAny([char[]]@('\', '/'))
+    if ($idx -lt 0) { return [PSCustomObject]@{ Parent = '.'; Leaf = $trimmed } }
+    $parent = $trimmed.Substring(0, $idx)
+    if ($parent.Length -eq 0 -or $parent -match '^[A-Za-z]:$') { $parent = $parent + '\' }
+    return [PSCustomObject]@{ Parent = $parent; Leaf = $trimmed.Substring($idx + 1) }
+}
+
+function Join-RemotePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Platform,
+        [string]$Parent,
+        [string]$Leaf
+    )
+    if ($Platform -eq 'linux') { return (Join-PosixPath -Parent $Parent -Leaf $Leaf) }
+    if ([string]::IsNullOrEmpty($Parent) -or $Parent -eq '.') { return $Leaf }
+    return [System.IO.Path]::Combine($Parent, $Leaf)
+}
+
+function Initialize-RemoteDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$Alias,
+        [Parameter(Mandatory = $true)][string]$Platform,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    $b64 = ConvertTo-Utf8Base64 -Value $Path
+    if ($Platform -eq 'linux') {
+        $res = Invoke-SshBashScript -Alias $Alias -Script "P=`$(printf '%s' '$b64' | base64 -d; printf x); P=`${P%x}; mkdir -p -- `"`$P`""
+    }
+    else {
+        $res = Invoke-SshScript -Alias $Alias -Script "`$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$b64')); if(-not(Test-Path -LiteralPath `$p)){ New-Item -ItemType Directory -Path `$p -Force | Out-Null }"
+    }
+    if ($res.ExitCode -ne 0) { throw "Failed to prepare remote directory: $($res.Stderr)" }
+}
+
+function Move-RemoteItem {
+    param(
+        [Parameter(Mandatory = $true)][string]$Alias,
+        [Parameter(Mandatory = $true)][string]$Platform,
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $s = ConvertTo-Utf8Base64 -Value $Source
+    $d = ConvertTo-Utf8Base64 -Value $Destination
+    if ($Platform -eq 'linux') {
+        $res = Invoke-SshBashScript -Alias $Alias -Script "S=`$(printf '%s' '$s' | base64 -d; printf x); S=`${S%x}; D=`$(printf '%s' '$d' | base64 -d; printf x); D=`${D%x}; mv -f -- `"`$S`" `"`$D`""
+    }
+    else {
+        $res = Invoke-SshScript -Alias $Alias -Script "`$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$s')); `$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$d')); Move-Item -LiteralPath `$s -Destination `$d -Force"
+    }
+    if ($res.ExitCode -ne 0) { throw "Remote rename failed: $($res.Stderr)" }
+}
+
+function Get-RemoteStatsForPlatform {
+    param(
+        [Parameter(Mandatory = $true)][string]$Alias,
+        [Parameter(Mandatory = $true)][string]$Platform,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    if ($Platform -eq 'linux') { return (Get-RemoteLinuxPathStats -Alias $Alias -RemotePath $Path) }
+    return (Get-RemotePathStats -Alias $Alias -RemotePath $Path)
 }
 
 function Invoke-Push {
@@ -584,75 +875,15 @@ function Invoke-Push {
         throw "Host unreachable: $($spec.Host)"
     }
 
+    $alias = $resolvedHost.Alias
     $platform = Get-ResolvedHostPlatform -Resolved $resolvedHost
     $localStats = Get-LocalPathStats -LocalPath $resolvedLocal
     $remotePath = $spec.Path
-    $remotePathB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remotePath))
-
-    if ($platform -eq 'linux') {
-        if ($localItem.PSIsContainer) {
-            $prepScript = "P=`$(printf '%s' '$remotePathB64' | base64 -d; printf x); P=`${P%x}; mkdir -p -- `"`$P`""
-            $prep = Invoke-SshBashScript -Alias $resolvedHost.Alias -Script $prepScript
-            if ($prep.ExitCode -ne 0) { throw "Failed to prepare remote Linux directory: $($prep.Stderr)" }
-
-            $remoteTarCmd = "tar -xf - -C " + (ConvertTo-PosixSingleQuoted -Value $remotePath)
-            $pipe = "tar.exe -cf - -C " + (Quote-CmdArg $resolvedLocal) + " . | ssh.exe -o BatchMode=yes " + $resolvedHost.Alias + " " + (Quote-CmdArg $remoteTarCmd)
-            & cmd.exe /d /c $pipe
-            if ($LASTEXITCODE -ne 0) { throw "tar stream push failed with exit $LASTEXITCODE" }
-
-            $remoteStats = Get-RemoteLinuxPathStats -Alias $resolvedHost.Alias -RemotePath $remotePath
-            if ($null -eq $remoteStats) { throw "Failed to verify remote Linux directory stats." }
-            if ($localStats.count -eq $remoteStats.count -and $localStats.bytes -eq $remoteStats.bytes) {
-                Write-Output "PUSH OK (dir verified): files=$($remoteStats.count) bytes=$($remoteStats.bytes)"
-                exit 0
-            }
-            throw "PUSH VERIFY MISMATCH: local(files=$($localStats.count), bytes=$($localStats.bytes)) vs remote(files=$($remoteStats.count), bytes=$($remoteStats.bytes))"
-        }
-        else {
-            $localDir = Split-Path -Parent $resolvedLocal
-            $localLeaf = Split-Path -Leaf $resolvedLocal
-            $posixParts = Split-PosixPath -Path $remotePath
-            $remoteParent = $posixParts.Parent
-            $remoteLeaf = $posixParts.Leaf
-
-            $prepScript = "DST=`$(printf '%s' '$remotePathB64' | base64 -d; printf x); DST=`${DST%x}; mkdir -p -- `"`$(dirname -- `"`$DST`")`""
-            $prep = Invoke-SshBashScript -Alias $resolvedHost.Alias -Script $prepScript
-            if ($prep.ExitCode -ne 0) { throw "Failed to prepare remote Linux parent dir: $($prep.Stderr)" }
-
-            $remoteTarCmd = "tar -xf - -C " + (ConvertTo-PosixSingleQuoted -Value $remoteParent)
-            $pipe = "tar.exe -cf - -C " + (Quote-CmdArg $localDir) + " " + (Quote-CmdArg $localLeaf) + " | ssh.exe -o BatchMode=yes " + $resolvedHost.Alias + " " + (Quote-CmdArg $remoteTarCmd)
-            & cmd.exe /d /c $pipe
-            if ($LASTEXITCODE -ne 0) { throw "tar stream push failed with exit $LASTEXITCODE" }
-
-            $verifyPath = Join-PosixPath -Parent $remoteParent -Leaf $localLeaf
-            if (-not [string]::Equals($localLeaf, $remoteLeaf, [System.StringComparison]::Ordinal)) {
-                $srcB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($verifyPath))
-                $mvScript = "S=`$(printf '%s' '$srcB64' | base64 -d; printf x); S=`${S%x}; D=`$(printf '%s' '$remotePathB64' | base64 -d; printf x); D=`${D%x}; mv -f -- `"`$S`" `"`$D`""
-                $mv = Invoke-SshBashScript -Alias $resolvedHost.Alias -Script $mvScript
-                if ($mv.ExitCode -ne 0) { throw "Remote Linux rename failed: $($mv.Stderr)" }
-                $verifyPath = $remotePath
-            }
-
-            $remoteStats = Get-RemoteLinuxPathStats -Alias $resolvedHost.Alias -RemotePath $verifyPath
-            if ($null -eq $remoteStats) { throw "Failed to verify remote Linux file hash." }
-            if ($localStats.sha256 -eq $remoteStats.sha256) {
-                Write-Output "PUSH OK (SHA-256 verified): $($remoteStats.sha256) bytes=$($remoteStats.bytes)"
-                exit 0
-            }
-            throw "PUSH SHA-256 MISMATCH: local=$($localStats.sha256) remote=$($remoteStats.sha256)"
-        }
-    }
 
     if ($localItem.PSIsContainer) {
-        $prep = Invoke-SshScript -Alias $resolvedHost.Alias -Script "`$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$remotePathB64')); if(-not(Test-Path -LiteralPath `$p)){ New-Item -ItemType Directory -Path `$p -Force | Out-Null }"
-        if ($prep.ExitCode -ne 0) { throw "Failed to prepare remote directory: $($prep.Stderr)" }
-
-        $remoteTarCmd = "tar.exe -xf - -C `"$remotePath`""
-        $pipe = "tar.exe -cf - -C " + (Quote-CmdArg $resolvedLocal) + " . | ssh.exe -o BatchMode=yes " + $resolvedHost.Alias + " " + (Quote-CmdArg $remoteTarCmd)
-        & cmd.exe /d /c $pipe
-        if ($LASTEXITCODE -ne 0) { throw "tar stream push failed with exit $LASTEXITCODE" }
-
-        $remoteStats = Get-RemotePathStats -Alias $resolvedHost.Alias -RemotePath $remotePath
+        Initialize-RemoteDirectory -Alias $alias -Platform $platform -Path $remotePath
+        Invoke-TarTransfer -Direction 'push' -Alias $alias -Platform $platform -LocalDir $resolvedLocal -RemoteDir $remotePath
+        $remoteStats = Get-RemoteStatsForPlatform -Alias $alias -Platform $platform -Path $remotePath
         if ($null -eq $remoteStats) { throw "Failed to verify remote directory stats." }
         if ($localStats.count -eq $remoteStats.count -and $localStats.bytes -eq $remoteStats.bytes) {
             Write-Output "PUSH OK (dir verified): files=$($remoteStats.count) bytes=$($remoteStats.bytes)"
@@ -660,44 +891,25 @@ function Invoke-Push {
         }
         throw "PUSH VERIFY MISMATCH: local(files=$($localStats.count), bytes=$($localStats.bytes)) vs remote(files=$($remoteStats.count), bytes=$($remoteStats.bytes))"
     }
-    else {
-        $localDir = Split-Path -Parent $resolvedLocal
-        $localLeaf = Split-Path -Leaf $resolvedLocal
-        $remoteParent = Split-Path -Parent $remotePath
-        $remoteLeaf = Split-Path -Leaf $remotePath
-        if ([string]::IsNullOrWhiteSpace($remoteParent)) { $remoteParent = '.' }
 
-        $prepScript = @"
-`$dst = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$remotePathB64'))
-`$parent = Split-Path -Parent `$dst
-if (-not [string]::IsNullOrWhiteSpace(`$parent) -and -not (Test-Path -LiteralPath `$parent)) {
-    New-Item -ItemType Directory -Path `$parent -Force | Out-Null
-}
-"@
-        $prep = Invoke-SshScript -Alias $resolvedHost.Alias -Script $prepScript
-        if ($prep.ExitCode -ne 0) { throw "Failed to prepare remote parent dir: $($prep.Stderr)" }
+    $localDir = Split-Path -Parent $resolvedLocal
+    $localLeaf = Split-Path -Leaf $resolvedLocal
+    $parts = Split-RemotePathParts -Platform $platform -Path $remotePath
+    Initialize-RemoteDirectory -Alias $alias -Platform $platform -Path $parts.Parent
+    Invoke-TarTransfer -Direction 'push' -Alias $alias -Platform $platform -LocalDir $localDir -LocalLeaf $localLeaf -RemoteDir $parts.Parent
 
-        $remoteTarCmd = "tar.exe -xf - -C `"$remoteParent`""
-        $pipe = "tar.exe -cf - -C " + (Quote-CmdArg $localDir) + " " + (Quote-CmdArg $localLeaf) + " | ssh.exe -o BatchMode=yes " + $resolvedHost.Alias + " " + (Quote-CmdArg $remoteTarCmd)
-        & cmd.exe /d /c $pipe
-        if ($LASTEXITCODE -ne 0) { throw "tar stream push failed with exit $LASTEXITCODE" }
-
-        $verifyPath = Join-Path $remoteParent $localLeaf
-        if (-not [string]::Equals($localLeaf, $remoteLeaf, [System.StringComparison]::Ordinal)) {
-            $srcB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($verifyPath))
-            $mv = Invoke-SshScript -Alias $resolvedHost.Alias -Script "`$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$srcB64')); `$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$remotePathB64')); Move-Item -LiteralPath `$s -Destination `$d -Force"
-            if ($mv.ExitCode -ne 0) { throw "Remote rename failed: $($mv.Stderr)" }
-            $verifyPath = $remotePath
-        }
-
-        $remoteStats = Get-RemotePathStats -Alias $resolvedHost.Alias -RemotePath $verifyPath
-        if ($null -eq $remoteStats) { throw "Failed to verify remote file hash." }
-        if ($localStats.sha256 -eq $remoteStats.sha256) {
-            Write-Output "PUSH OK (SHA-256 verified): $($remoteStats.sha256) bytes=$($remoteStats.bytes)"
-            exit 0
-        }
-        throw "PUSH SHA-256 MISMATCH: local=$($localStats.sha256) remote=$($remoteStats.sha256)"
+    $verifyPath = Join-RemotePath -Platform $platform -Parent $parts.Parent -Leaf $localLeaf
+    if (-not [string]::Equals($localLeaf, $parts.Leaf, [System.StringComparison]::Ordinal)) {
+        Move-RemoteItem -Alias $alias -Platform $platform -Source $verifyPath -Destination $remotePath
+        $verifyPath = $remotePath
     }
+    $remoteStats = Get-RemoteStatsForPlatform -Alias $alias -Platform $platform -Path $verifyPath
+    if ($null -eq $remoteStats) { throw "Failed to verify remote file hash." }
+    if ($localStats.sha256 -eq $remoteStats.sha256) {
+        Write-Output "PUSH OK (SHA-256 verified): $($remoteStats.sha256) bytes=$($remoteStats.bytes)"
+        exit 0
+    }
+    throw "PUSH SHA-256 MISMATCH: local=$($localStats.sha256) remote=$($remoteStats.sha256)"
 }
 
 function Invoke-Pull {
@@ -715,71 +927,9 @@ function Invoke-Pull {
         throw "Host unreachable: $($spec.Host)"
     }
 
+    $alias = $resolvedHost.Alias
     $platform = Get-ResolvedHostPlatform -Resolved $resolvedHost
-    if ($platform -eq 'linux') {
-        $remoteStats = Get-RemoteLinuxPathStats -Alias $resolvedHost.Alias -RemotePath $spec.Path
-        if ($null -eq $remoteStats) {
-            throw "Remote path not found or inaccessible: $($spec.Path)"
-        }
-
-        if ($remoteStats.kind -eq 'dir') {
-            if (-not (Test-Path -LiteralPath $localPath)) {
-                [void](New-Item -ItemType Directory -Path $localPath -Force)
-            }
-            $localFull = (Resolve-Path -LiteralPath $localPath).Path
-            $remoteTarCmd = "tar -cf - -C " + (ConvertTo-PosixSingleQuoted -Value $spec.Path) + " ."
-            $pipe = "ssh.exe -o BatchMode=yes " + $resolvedHost.Alias + " " + (Quote-CmdArg $remoteTarCmd) + " | tar.exe -xf - -C " + (Quote-CmdArg $localFull)
-            & cmd.exe /d /c $pipe
-            if ($LASTEXITCODE -ne 0) { throw "tar stream pull failed with exit $LASTEXITCODE" }
-
-            $localStats = Get-LocalPathStats -LocalPath $localFull
-            if ($localStats.count -eq $remoteStats.count -and $localStats.bytes -eq $remoteStats.bytes) {
-                Write-Output "PULL OK (dir verified): files=$($localStats.count) bytes=$($localStats.bytes)"
-                exit 0
-            }
-            throw "PULL VERIFY MISMATCH: remote(files=$($remoteStats.count), bytes=$($remoteStats.bytes)) vs local(files=$($localStats.count), bytes=$($localStats.bytes))"
-        }
-        else {
-            $posixParts = Split-PosixPath -Path $spec.Path
-            $remoteParent = $posixParts.Parent
-            $remoteLeaf = $posixParts.Leaf
-            $targetIsDir = (Test-Path -LiteralPath $localPath) -and ((Get-Item -LiteralPath $localPath -Force).PSIsContainer)
-            $extractDir = ''
-            $finalFile = ''
-            if ($targetIsDir) {
-                $extractDir = (Resolve-Path -LiteralPath $localPath).Path
-                $finalFile = Join-Path $extractDir $remoteLeaf
-            }
-            else {
-                $parent = Split-Path -Parent $localPath
-                if ([string]::IsNullOrWhiteSpace($parent)) { $parent = (Get-Location).Path }
-                if (-not (Test-Path -LiteralPath $parent)) {
-                    [void](New-Item -ItemType Directory -Path $parent -Force)
-                }
-                $extractDir = (Resolve-Path -LiteralPath $parent).Path
-                $finalFile = Join-Path $extractDir (Split-Path -Leaf $localPath)
-            }
-
-            $remoteTarCmd = "tar -cf - -C " + (ConvertTo-PosixSingleQuoted -Value $remoteParent) + " " + (ConvertTo-PosixSingleQuoted -Value $remoteLeaf)
-            $pipe = "ssh.exe -o BatchMode=yes " + $resolvedHost.Alias + " " + (Quote-CmdArg $remoteTarCmd) + " | tar.exe -xf - -C " + (Quote-CmdArg $extractDir)
-            & cmd.exe /d /c $pipe
-            if ($LASTEXITCODE -ne 0) { throw "tar stream pull failed with exit $LASTEXITCODE" }
-
-            $extractedFile = Join-Path $extractDir $remoteLeaf
-            if (-not [string]::Equals($extractedFile, $finalFile, [System.StringComparison]::OrdinalIgnoreCase)) {
-                Move-Item -LiteralPath $extractedFile -Destination $finalFile -Force
-            }
-
-            $localStats = Get-LocalPathStats -LocalPath $finalFile
-            if ($localStats.sha256 -eq $remoteStats.sha256) {
-                Write-Output "PULL OK (SHA-256 verified): $($localStats.sha256) bytes=$($localStats.bytes)"
-                exit 0
-            }
-            throw "PULL SHA-256 MISMATCH: remote=$($remoteStats.sha256) local=$($localStats.sha256)"
-        }
-    }
-
-    $remoteStats = Get-RemotePathStats -Alias $resolvedHost.Alias -RemotePath $spec.Path
+    $remoteStats = Get-RemoteStatsForPlatform -Alias $alias -Platform $platform -Path $spec.Path
     if ($null -eq $remoteStats) {
         throw "Remote path not found or inaccessible: $($spec.Path)"
     }
@@ -789,11 +939,7 @@ function Invoke-Pull {
             [void](New-Item -ItemType Directory -Path $localPath -Force)
         }
         $localFull = (Resolve-Path -LiteralPath $localPath).Path
-        $remoteTarCmd = "tar.exe -cf - -C `"$($spec.Path)`" ."
-        $pipe = "ssh.exe -o BatchMode=yes " + $resolvedHost.Alias + " " + (Quote-CmdArg $remoteTarCmd) + " | tar.exe -xf - -C " + (Quote-CmdArg $localFull)
-        & cmd.exe /d /c $pipe
-        if ($LASTEXITCODE -ne 0) { throw "tar stream pull failed with exit $LASTEXITCODE" }
-
+        Invoke-TarTransfer -Direction 'pull' -Alias $alias -Platform $platform -LocalDir $localFull -RemoteDir $spec.Path
         $localStats = Get-LocalPathStats -LocalPath $localFull
         if ($localStats.count -eq $remoteStats.count -and $localStats.bytes -eq $remoteStats.bytes) {
             Write-Output "PULL OK (dir verified): files=$($localStats.count) bytes=$($localStats.bytes)"
@@ -801,49 +947,186 @@ function Invoke-Pull {
         }
         throw "PULL VERIFY MISMATCH: remote(files=$($remoteStats.count), bytes=$($remoteStats.bytes)) vs local(files=$($localStats.count), bytes=$($localStats.bytes))"
     }
-    else {
-        $remoteParent = Split-Path -Parent $spec.Path
-        $remoteLeaf = Split-Path -Leaf $spec.Path
-        $targetIsDir = (Test-Path -LiteralPath $localPath) -and ((Get-Item -LiteralPath $localPath -Force).PSIsContainer)
-        $extractDir = ''
-        $finalFile = ''
-        if ($targetIsDir) {
-            $extractDir = (Resolve-Path -LiteralPath $localPath).Path
-            $finalFile = Join-Path $extractDir $remoteLeaf
-        }
-        else {
-            $parent = Split-Path -Parent $localPath
-            if ([string]::IsNullOrWhiteSpace($parent)) { $parent = (Get-Location).Path }
-            if (-not (Test-Path -LiteralPath $parent)) {
-                [void](New-Item -ItemType Directory -Path $parent -Force)
-            }
-            $extractDir = (Resolve-Path -LiteralPath $parent).Path
-            $finalFile = Join-Path $extractDir (Split-Path -Leaf $localPath)
-        }
 
-        $remoteTarCmd = "tar.exe -cf - -C `"$remoteParent`" `"$remoteLeaf`""
-        $pipe = "ssh.exe -o BatchMode=yes " + $resolvedHost.Alias + " " + (Quote-CmdArg $remoteTarCmd) + " | tar.exe -xf - -C " + (Quote-CmdArg $extractDir)
-        & cmd.exe /d /c $pipe
-        if ($LASTEXITCODE -ne 0) { throw "tar stream pull failed with exit $LASTEXITCODE" }
-
-        $extractedFile = Join-Path $extractDir $remoteLeaf
-        if (-not [string]::Equals($extractedFile, $finalFile, [System.StringComparison]::OrdinalIgnoreCase)) {
-            Move-Item -LiteralPath $extractedFile -Destination $finalFile -Force
-        }
-
-        $localStats = Get-LocalPathStats -LocalPath $finalFile
-        if ($localStats.sha256 -eq $remoteStats.sha256) {
-            Write-Output "PULL OK (SHA-256 verified): $($localStats.sha256) bytes=$($localStats.bytes)"
-            exit 0
-        }
-        throw "PULL SHA-256 MISMATCH: remote=$($remoteStats.sha256) local=$($localStats.sha256)"
+    $parts = Split-RemotePathParts -Platform $platform -Path $spec.Path
+    $targetIsDir = (Test-Path -LiteralPath $localPath) -and ((Get-Item -LiteralPath $localPath -Force).PSIsContainer)
+    if ($targetIsDir) {
+        $extractDir = (Resolve-Path -LiteralPath $localPath).Path
+        $finalFile = Join-Path $extractDir $parts.Leaf
     }
+    else {
+        $parent = Split-Path -Parent $localPath
+        if ([string]::IsNullOrWhiteSpace($parent)) { $parent = (Get-Location).Path }
+        if (-not (Test-Path -LiteralPath $parent)) {
+            [void](New-Item -ItemType Directory -Path $parent -Force)
+        }
+        $extractDir = (Resolve-Path -LiteralPath $parent).Path
+        $finalFile = Join-Path $extractDir (Split-Path -Leaf $localPath)
+    }
+
+    Invoke-TarTransfer -Direction 'pull' -Alias $alias -Platform $platform -LocalDir $extractDir -RemoteDir $parts.Parent -RemoteLeaf $parts.Leaf
+
+    $extractedFile = Join-Path $extractDir $parts.Leaf
+    if (-not [string]::Equals($extractedFile, $finalFile, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Move-Item -LiteralPath $extractedFile -Destination $finalFile -Force
+    }
+    $localStats = Get-LocalPathStats -LocalPath $finalFile
+    if ($localStats.sha256 -eq $remoteStats.sha256) {
+        Write-Output "PULL OK (SHA-256 verified): $($localStats.sha256) bytes=$($localStats.bytes)"
+        exit 0
+    }
+    throw "PULL SHA-256 MISMATCH: remote=$($remoteStats.sha256) local=$($localStats.sha256)"
 }
 
 function New-RunId {
     $ts = (Get-Date).ToString('yyyyMMdd-HHmmss')
     $rand = -join ((1..4) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
     return "$ts-$rand"
+}
+
+function Get-RunsRoot {
+    return (Join-Path (Join-Path $script:BridgeRoot 'state') 'runs')
+}
+
+function Save-RunOutcome {
+    param(
+        [Parameter(Mandatory = $true)][string]$RunDir,
+        [AllowEmptyString()][string]$Stdout = '',
+        [AllowEmptyString()][string]$Stderr = '',
+        [int]$ExitCode
+    )
+    Write-Utf8File -Path (Join-Path $RunDir 'stdout.json') -Content $Stdout
+    Write-Utf8File -Path (Join-Path $RunDir 'stderr.log') -Content $Stderr
+    # exit.txt last: its presence marks the run as finished.
+    Write-Utf8File -Path (Join-Path $RunDir 'exit.txt') -Content ([string]$ExitCode)
+}
+
+function Read-RunnerInfo {
+    param([Parameter(Mandatory = $true)][string]$RunDir)
+    $p = Join-Path $RunDir 'runner.json'
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    try { return ((Read-Utf8File -Path $p) | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-RemoteRunnerPollScript {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootPick,
+        [Parameter(Mandatory = $true)][string]$RunId
+    )
+    $runIdEsc = $RunId -replace "'", "''"
+    return @"
+$RootPick
+if (-not `$meshdeckRoot) { Write-Output 'PENDING'; exit 0 }
+`$base = Join-Path (Join-Path `$meshdeckRoot 'runner') 'done'
+`$rf = Join-Path `$base '$runIdEsc.result.json'
+if (-not (Test-Path -LiteralPath `$rf)) { Write-Output 'PENDING'; exit 0 }
+`$r = [IO.File]::ReadAllText(`$rf, [Text.Encoding]::UTF8) | ConvertFrom-Json
+`$of = Join-Path `$base '$runIdEsc.stdout'
+`$ef = Join-Path `$base '$runIdEsc.stderr'
+`$ob = if (Test-Path -LiteralPath `$of) { [Convert]::ToBase64String([IO.File]::ReadAllBytes(`$of)) } else { '' }
+`$eb = if (Test-Path -LiteralPath `$ef) { [Convert]::ToBase64String([IO.File]::ReadAllBytes(`$ef)) } else { '' }
+[PSCustomObject]@{ ready = `$true; exitCode = [int]`$r.exitCode; stdoutB64 = `$ob; stderrB64 = `$eb } | ConvertTo-Json -Compress
+"@
+}
+
+function Receive-RunnerResult {
+    # Collects a runner job result (local runner\done or remote runner\done over SSH) into state/runs/<id>.
+    # Returns $true once exit.txt exists for the run.
+    param(
+        [Parameter(Mandatory = $true)][string]$RunDir,
+        [object]$RunnerInfo = $null,
+        [hashtable]$HostCache = $null
+    )
+    if (Test-Path -LiteralPath (Join-Path $RunDir 'exit.txt')) { return $true }
+    if ($null -eq $RunnerInfo) { $RunnerInfo = Read-RunnerInfo -RunDir $RunDir }
+    if ($null -eq $RunnerInfo) { return $false }
+    $runId = [string]$RunnerInfo.runId
+
+    if ([string]$RunnerInfo.location -eq 'local') {
+        $doneDir = [string]$RunnerInfo.doneDir
+        if ([string]::IsNullOrWhiteSpace($doneDir)) { $doneDir = Join-Path (Join-Path $script:BridgeRoot 'runner') 'done' }
+        $resFile = Join-Path $doneDir "$runId.result.json"
+        if (-not (Test-Path -LiteralPath $resFile)) { return $false }
+        $rObj = (Read-Utf8File -Path $resFile) | ConvertFrom-Json
+        $outText = Read-Utf8File -Path (Join-Path $doneDir "$runId.stdout")
+        $errText = Read-Utf8File -Path (Join-Path $doneDir "$runId.stderr")
+        Save-RunOutcome -RunDir $RunDir -Stdout $outText -Stderr $errText -ExitCode ([int]$rObj.exitCode)
+        return $true
+    }
+
+    $hostName = [string]$RunnerInfo.host
+    $resolved = $null
+    if ($null -ne $HostCache -and $HostCache.ContainsKey($hostName)) {
+        $resolved = $HostCache[$hostName]
+    }
+    else {
+        $resolved = Resolve-BridgeHost -Target $hostName
+        if ($null -ne $HostCache) { $HostCache[$hostName] = $resolved }
+    }
+    if ($null -eq $resolved -or -not $resolved.Reachable) { return $false }
+    $rootPick = Get-PeerRootCandidatesScript -HostEntry $resolved.Config -Marker 'runner\agent-runner.ps1'
+    $pRes = Invoke-SshScript -Alias $resolved.Alias -Script (Get-RemoteRunnerPollScript -RootPick $rootPick -RunId $runId) -TimeoutMs 30000
+    if ($pRes.ExitCode -ne 0 -or $pRes.Stdout.Trim() -eq 'PENDING') { return $false }
+    $line = ($pRes.Stdout.Trim() -split "`r?`n") | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1
+    if ([string]::IsNullOrWhiteSpace($line)) { return $false }
+    $pr = $line | ConvertFrom-Json
+    $outText = ''
+    $errText = ''
+    if (-not [string]::IsNullOrEmpty($pr.stdoutB64)) {
+        $outText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pr.stdoutB64))
+    }
+    if (-not [string]::IsNullOrEmpty($pr.stderrB64)) {
+        $errText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pr.stderrB64))
+    }
+    Save-RunOutcome -RunDir $RunDir -Stdout $outText -Stderr $errText -ExitCode ([int]$pr.exitCode)
+    return $true
+}
+
+function Get-BackgroundWorkerScript {
+    # Detached worker: runs one process, optionally feeds the prompt (from request.json) on stdin,
+    # then records stdout/stderr/exit into the run directory.
+    param(
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [Parameter(Mandatory = $true)][string]$Arguments,
+        [Parameter(Mandatory = $true)][string]$RunDir,
+        [bool]$PromptOnStdin = $false
+    )
+    $template = @'
+$ErrorActionPreference = 'Continue'
+$runDir = '__RUN_DIR__'
+$enc = New-Object Text.UTF8Encoding($false)
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = '__FILE__'
+$psi.Arguments = '__ARGS__'
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$psi.RedirectStandardInput = $true
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError = $true
+$psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+$psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+$p = [System.Diagnostics.Process]::Start($psi)
+$ot = $p.StandardOutput.ReadToEndAsync()
+$et = $p.StandardError.ReadToEndAsync()
+try {
+    if ('__STDIN__' -eq '1') {
+        $req = [IO.File]::ReadAllText((Join-Path $runDir 'request.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json
+        $pb = $enc.GetBytes([string]$req.prompt)
+        $p.StandardInput.BaseStream.Write($pb, 0, $pb.Length)
+        $p.StandardInput.BaseStream.Flush()
+    }
+}
+catch {}
+finally {
+    try { $p.StandardInput.Close() } catch {}
+}
+$p.WaitForExit()
+[IO.File]::WriteAllText((Join-Path $runDir 'stdout.json'), $ot.GetAwaiter().GetResult(), $enc)
+[IO.File]::WriteAllText((Join-Path $runDir 'stderr.log'), $et.GetAwaiter().GetResult(), $enc)
+[IO.File]::WriteAllText((Join-Path $runDir 'exit.txt'), [string]$p.ExitCode, $enc)
+'@
+    $stdinFlag = if ($PromptOnStdin) { '1' } else { '0' }
+    return $template.Replace('__RUN_DIR__', ($RunDir -replace "'", "''")).Replace('__FILE__', ($FileName -replace "'", "''")).Replace('__ARGS__', ($Arguments -replace "'", "''")).Replace('__STDIN__', $stdinFlag)
 }
 
 function Invoke-Agent {
@@ -860,6 +1143,7 @@ function Invoke-Agent {
     $useRunner = $false
     $jsonMode = $false
     $timeoutSec = 300
+    $timeoutExplicit = $false
 
     $i = 1
     while ($i -lt $ArgsList.Count) {
@@ -869,7 +1153,7 @@ function Invoke-Agent {
             'engine'     { $i++; $engine = $ArgsList[$i] }
             'prompt'     { $i++; $prompt = $ArgsList[$i] }
             'cwd'        { $i++; $cwd = $ArgsList[$i] }
-            'timeoutsec' { $i++; $timeoutSec = [int]$ArgsList[$i] }
+            'timeoutsec' { $i++; $timeoutSec = [int]$ArgsList[$i]; $timeoutExplicit = $true }
             'allowwrite' { $allowWrite = $true }
             'background' { $background = $true }
             'userunner'  { $useRunner = $true }
@@ -912,12 +1196,11 @@ function Invoke-Agent {
     }
 
     if ($useRunner -and $platform -eq 'linux') {
-        throw "Runner mode (-UseRunner) uses Windows DPAPI credentials and is Windows-only. Omit -UseRunner for Linux host '$targetHost'."
+        throw "Runner mode (-UseRunner) queues the job for the Windows agent-runner Scheduled Task (runs in the user's interactive logon session) and is Windows-only. Omit -UseRunner for Linux host '$targetHost'."
     }
 
     $runId = New-RunId
-    $runsRoot = Join-Path (Join-Path $script:BridgeRoot 'state') 'runs'
-    $runDir = Join-Path $runsRoot $runId
+    $runDir = Join-Path (Get-RunsRoot) $runId
     [void](New-Item -ItemType Directory -Path $runDir -Force)
 
     $requestObj = [PSCustomObject]@{
@@ -936,44 +1219,32 @@ function Invoke-Agent {
         selectionReason = $selectionReason
         prompt          = $prompt
     }
+    if ($useRunner -and $timeoutExplicit) {
+        # The runner kills the job after this many seconds (runner default applies otherwise).
+        $requestObj | Add-Member -NotePropertyName 'jobTimeoutSec' -NotePropertyValue $timeoutSec
+    }
     $reqPath = Join-Path $runDir 'request.json'
-    Write-Utf8File -Path $reqPath -Content ($requestObj | ConvertTo-Json -Depth 6)
-
-    $stdoutPath = Join-Path $runDir 'stdout.json'
-    $stderrPath = Join-Path $runDir 'stderr.log'
-    $exitPath = Join-Path $runDir 'exit.txt'
+    $requestJson = $requestObj | ConvertTo-Json -Depth 6
+    Write-Utf8File -Path $reqPath -Content $requestJson
 
     if ($useRunner) {
+        $hostCache = @{}
         if ($isLocal) {
-            $queueDir = Join-Path (Join-Path $script:BridgeRoot 'runner') 'queue'
+            $runnerBase = Join-Path $script:BridgeRoot 'runner'
+            $queueDir = Join-Path $runnerBase 'queue'
             if (-not (Test-Path -LiteralPath $queueDir)) { [void](New-Item -ItemType Directory -Path $queueDir -Force) }
-            $jobPath = Join-Path $queueDir "$runId.job.json"
-            Write-Utf8File -Path $jobPath -Content ($requestObj | ConvertTo-Json -Depth 6)
-            if ($background) {
-                Write-Output "STARTED (runner/local): runId=$runId host=$targetHost engine=$engine"
-                exit 0
+            Write-Utf8File -Path (Join-Path $queueDir "$runId.job.json") -Content $requestJson
+            $runnerInfo = [PSCustomObject]@{
+                runId    = $runId
+                location = 'local'
+                host     = $targetHost
+                alias    = 'local'
+                doneDir  = (Join-Path $runnerBase 'done')
+                queuedAt = (Get-Date).ToUniversalTime().ToString('o')
             }
-            $doneDir = Join-Path (Join-Path $script:BridgeRoot 'runner') 'done'
-            $resFile = Join-Path $doneDir "$runId.result.json"
-            $deadline = (Get-Date).AddSeconds($timeoutSec)
-            while ((Get-Date) -lt $deadline) {
-                if (Test-Path -LiteralPath $resFile) {
-                    $rObj = (Read-Utf8File -Path $resFile) | ConvertFrom-Json
-                    $outF = Join-Path $doneDir "$runId.stdout"
-                    $errF = Join-Path $doneDir "$runId.stderr"
-                    if (Test-Path -LiteralPath $outF) { Copy-Item -LiteralPath $outF -Destination $stdoutPath -Force }
-                    if (Test-Path -LiteralPath $errF) { Copy-Item -LiteralPath $errF -Destination $stderrPath -Force }
-                    Write-Utf8File -Path $exitPath -Content ([string]$rObj.exitCode)
-                    Show-RunResult -RunId $runId -RunDir $runDir -JsonMode $jsonMode
-                    exit ([int]$rObj.exitCode)
-                }
-                Start-Sleep -Seconds 2
-            }
-            Write-Utf8File -Path $exitPath -Content '124'
-            throw "Runner job timed out after ${timeoutSec}s (runId=$runId)"
         }
         else {
-            $jobB64 = [Convert]::ToBase64String((Get-Utf8NoBom).GetBytes(($requestObj | ConvertTo-Json -Depth 6)))
+            $jobB64 = [Convert]::ToBase64String((Get-Utf8NoBom).GetBytes($requestJson))
             # Spec 6.1 (M-5): bridgePath -> %USERPROFILE%\meshdeck -> legacy roots; first one with runner\agent-runner.ps1.
             $rootPick = Get-PeerRootCandidatesScript -HostEntry $resolved.Config -Marker 'runner\agent-runner.ps1'
             $remoteQueueScript = @"
@@ -991,130 +1262,56 @@ Write-Output 'QUEUED'
             if ($qRes.ExitCode -ne 0) {
                 throw "Failed to enqueue remote runner job: $($qRes.Stderr)"
             }
-            if ($background) {
-                Write-Output "STARTED (runner/remote): runId=$runId host=$targetHost engine=$engine"
-                exit 0
+            $runnerInfo = [PSCustomObject]@{
+                runId    = $runId
+                location = 'remote'
+                host     = $targetHost
+                alias    = $resolved.Alias
+                doneDir  = ''
+                queuedAt = (Get-Date).ToUniversalTime().ToString('o')
             }
-            $deadline = (Get-Date).AddSeconds($timeoutSec)
-            while ((Get-Date) -lt $deadline) {
-                $pollScript = @"
-$rootPick
-if (-not `$meshdeckRoot) { Write-Output 'PENDING'; exit 0 }
-`$base = Join-Path (Join-Path `$meshdeckRoot 'runner') 'done'
-`$rf = Join-Path `$base '$runId.result.json'
-if (-not (Test-Path -LiteralPath `$rf)) { Write-Output 'PENDING'; exit 0 }
-`$r = [IO.File]::ReadAllText(`$rf, [Text.Encoding]::UTF8) | ConvertFrom-Json
-`$of = Join-Path `$base '$runId.stdout'
-`$ef = Join-Path `$base '$runId.stderr'
-`$ob = if (Test-Path -LiteralPath `$of) { [Convert]::ToBase64String([IO.File]::ReadAllBytes(`$of)) } else { '' }
-`$eb = if (Test-Path -LiteralPath `$ef) { [Convert]::ToBase64String([IO.File]::ReadAllBytes(`$ef)) } else { '' }
-[PSCustomObject]@{ ready = `$true; exitCode = [int]`$r.exitCode; stdoutB64 = `$ob; stderrB64 = `$eb } | ConvertTo-Json -Compress
-"@
-                $pRes = Invoke-SshScript -Alias $resolved.Alias -Script $pollScript -TimeoutMs 30000
-                if ($pRes.ExitCode -eq 0 -and $pRes.Stdout.Trim() -ne 'PENDING') {
-                    $line = ($pRes.Stdout.Trim() -split "`r?`n") | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1
-                    if (-not [string]::IsNullOrWhiteSpace($line)) {
-                        $pr = $line | ConvertFrom-Json
-                        $outText = ''
-                        $errText = ''
-                        if (-not [string]::IsNullOrEmpty($pr.stdoutB64)) {
-                            $outText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pr.stdoutB64))
-                        }
-                        if (-not [string]::IsNullOrEmpty($pr.stderrB64)) {
-                            $errText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($pr.stderrB64))
-                        }
-                        Write-Utf8File -Path $stdoutPath -Content $outText
-                        Write-Utf8File -Path $stderrPath -Content $errText
-                        Write-Utf8File -Path $exitPath -Content ([string]$pr.exitCode)
-                        Show-RunResult -RunId $runId -RunDir $runDir -JsonMode $jsonMode
-                        exit ([int]$pr.exitCode)
-                    }
-                }
-                Start-Sleep -Seconds 2
-            }
-            Write-Utf8File -Path $exitPath -Content '124'
-            throw "Remote runner job timed out after ${timeoutSec}s (runId=$runId)"
+            $hostCache[$targetHost] = $resolved
         }
+        Write-Utf8File -Path (Join-Path $runDir 'runner.json') -Content ($runnerInfo | ConvertTo-Json -Depth 4)
+
+        if ($background) {
+            Write-Output "STARTED (runner/$($runnerInfo.location)): runId=$runId host=$targetHost engine=$engine"
+            Write-Output "Collect the result with: pc wait $runId   (or pc logs $runId)"
+            exit 0
+        }
+        $deadline = (Get-Date).AddSeconds($timeoutSec)
+        while ((Get-Date) -lt $deadline) {
+            if (Receive-RunnerResult -RunDir $runDir -RunnerInfo $runnerInfo -HostCache $hostCache) {
+                Show-RunResult -RunId $runId -RunDir $runDir -JsonMode $jsonMode
+                $code = 0
+                [void][int]::TryParse((Read-Utf8File -Path (Join-Path $runDir 'exit.txt')).Trim(), [ref]$code)
+                exit $code
+            }
+            Start-Sleep -Seconds 2
+        }
+        throw "Runner job not finished after ${timeoutSec}s (runId=$runId). It keeps running in the runner; collect it later with: pc wait $runId"
     }
 
-    $agentScript = Build-AgentCommand -Engine $engine -Prompt $prompt -Cwd $cwd -AllowWrite:$allowWrite -ModelHint $modelHint -Platform $platform
+    # Windows targets read the prompt from stdin (not from the command line); Linux keeps the bash/base64 form.
+    $promptOnStdin = ($platform -ne 'linux')
+    $agentScript = Build-AgentCommand -Engine $engine -Prompt $prompt -Cwd $cwd -AllowWrite:$allowWrite -ModelHint $modelHint -Platform $platform -PromptFromStdin:$promptOnStdin
+    $promptBytes = (Get-Utf8NoBom).GetBytes($prompt)
 
     if ($background) {
         $bgScriptPath = Join-Path $runDir 'bg-worker.ps1'
-        $modEsc = $script:ModulePath -replace "'", "''"
-        $outEsc = $stdoutPath -replace "'", "''"
-        $errEsc = $stderrPath -replace "'", "''"
-        $exitEsc = $exitPath -replace "'", "''"
         if ($isLocal) {
             $agentB64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($agentScript))
-            $bgBody = @"
-`$ErrorActionPreference = 'Continue'
-`$psi = New-Object System.Diagnostics.ProcessStartInfo
-`$psi.FileName = 'powershell.exe'
-`$psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $agentB64'
-`$psi.UseShellExecute = `$false
-`$psi.CreateNoWindow = `$true
-`$psi.RedirectStandardOutput = `$true
-`$psi.RedirectStandardError = `$true
-`$psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-`$psi.StandardErrorEncoding = [Text.Encoding]::UTF8
-`$p = [System.Diagnostics.Process]::Start(`$psi)
-`$o = `$p.StandardOutput.ReadToEnd()
-`$e = `$p.StandardError.ReadToEnd()
-`$p.WaitForExit()
-`$enc = New-Object Text.UTF8Encoding(`$false)
-[IO.File]::WriteAllText('$outEsc', `$o, `$enc)
-[IO.File]::WriteAllText('$errEsc', `$e, `$enc)
-[IO.File]::WriteAllText('$exitEsc', [string]`$p.ExitCode, `$enc)
-"@
+            $bgBody = Get-BackgroundWorkerScript -FileName 'powershell.exe' -Arguments "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $agentB64" -RunDir $runDir -PromptOnStdin $true
         }
         elseif ($platform -eq 'linux') {
-            $aliasEsc = $resolved.Alias -replace "'", "''"
+            Assert-SafeSshAlias -Alias $resolved.Alias
             $agentCmdB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($agentScript))
-            $bgBody = @"
-`$ErrorActionPreference = 'Continue'
-`$psi = New-Object System.Diagnostics.ProcessStartInfo
-`$psi.FileName = 'ssh.exe'
-`$psi.Arguments = '-o BatchMode=yes -o ConnectTimeout=8 $aliasEsc "bash -lc ''printf %s $agentCmdB64 | base64 -d | bash''"'
-`$psi.UseShellExecute = `$false
-`$psi.CreateNoWindow = `$true
-`$psi.RedirectStandardOutput = `$true
-`$psi.RedirectStandardError = `$true
-`$psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-`$psi.StandardErrorEncoding = [Text.Encoding]::UTF8
-`$p = [System.Diagnostics.Process]::Start(`$psi)
-`$o = `$p.StandardOutput.ReadToEnd()
-`$e = `$p.StandardError.ReadToEnd()
-`$p.WaitForExit()
-`$enc = New-Object Text.UTF8Encoding(`$false)
-[IO.File]::WriteAllText('$outEsc', `$o, `$enc)
-[IO.File]::WriteAllText('$errEsc', `$e, `$enc)
-[IO.File]::WriteAllText('$exitEsc', [string]`$p.ExitCode, `$enc)
-"@
+            $bgBody = Get-BackgroundWorkerScript -FileName 'ssh.exe' -Arguments "-o BatchMode=yes -o ConnectTimeout=8 $($resolved.Alias) `"bash -lc 'printf %s $agentCmdB64 | base64 -d | bash'`"" -RunDir $runDir -PromptOnStdin $false
         }
         else {
-            $aliasEsc = $resolved.Alias -replace "'", "''"
-            $agentB64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($agentScript))
-            $bgBody = @"
-`$ErrorActionPreference = 'Continue'
-`$psi = New-Object System.Diagnostics.ProcessStartInfo
-`$psi.FileName = 'ssh.exe'
-`$psi.Arguments = '-o BatchMode=yes -o ConnectTimeout=8 $aliasEsc "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $agentB64"'
-`$psi.UseShellExecute = `$false
-`$psi.CreateNoWindow = `$true
-`$psi.RedirectStandardOutput = `$true
-`$psi.RedirectStandardError = `$true
-`$psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-`$psi.StandardErrorEncoding = [Text.Encoding]::UTF8
-`$p = [System.Diagnostics.Process]::Start(`$psi)
-`$o = `$p.StandardOutput.ReadToEnd()
-`$e = `$p.StandardError.ReadToEnd()
-`$p.WaitForExit()
-`$enc = New-Object Text.UTF8Encoding(`$false)
-[IO.File]::WriteAllText('$outEsc', `$o, `$enc)
-[IO.File]::WriteAllText('$errEsc', `$e, `$enc)
-[IO.File]::WriteAllText('$exitEsc', [string]`$p.ExitCode, `$enc)
-"@
+            Assert-SafeSshAlias -Alias $resolved.Alias
+            $encCmd = ConvertTo-EncodedPsCommand -Script $agentScript -Shell 'powershell'
+            $bgBody = Get-BackgroundWorkerScript -FileName 'ssh.exe' -Arguments "-o BatchMode=yes -o ConnectTimeout=8 $($resolved.Alias) `"$encCmd`"" -RunDir $runDir -PromptOnStdin $true
         }
         Write-Utf8File -Path $bgScriptPath -Content $bgBody
         Start-Process -FilePath (Get-PreferredPowerShell) -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$bgScriptPath`"" -WindowStyle Hidden | Out-Null
@@ -1123,17 +1320,15 @@ if (-not (Test-Path -LiteralPath `$rf)) { Write-Output 'PENDING'; exit 0 }
     }
 
     if ($isLocal) {
-        $execRes = Invoke-LocalScript -Script $agentScript -TimeoutMs ($timeoutSec * 1000)
+        $execRes = Invoke-LocalScript -Script $agentScript -TimeoutMs ($timeoutSec * 1000) -StdinBytes $promptBytes
     }
     elseif ($platform -eq 'linux') {
         $execRes = Invoke-SshBashScript -Alias $resolved.Alias -Script $agentScript -TimeoutMs ($timeoutSec * 1000)
     }
     else {
-        $execRes = Invoke-SshScript -Alias $resolved.Alias -Script $agentScript -TimeoutMs ($timeoutSec * 1000)
+        $execRes = Invoke-SshScript -Alias $resolved.Alias -Script $agentScript -TimeoutMs ($timeoutSec * 1000) -StdinBytes $promptBytes
     }
-    Write-Utf8File -Path $stdoutPath -Content $execRes.Stdout
-    Write-Utf8File -Path $stderrPath -Content $execRes.Stderr
-    Write-Utf8File -Path $exitPath -Content ([string]$execRes.ExitCode)
+    Save-RunOutcome -RunDir $runDir -Stdout $execRes.Stdout -Stderr $execRes.Stderr -ExitCode $execRes.ExitCode
     Show-RunResult -RunId $runId -RunDir $runDir -JsonMode $jsonMode
     exit $execRes.ExitCode
 }
@@ -1161,7 +1356,7 @@ function Show-RunResult {
 }
 
 function Invoke-Runs {
-    $runsRoot = Join-Path (Join-Path $script:BridgeRoot 'state') 'runs'
+    $runsRoot = Get-RunsRoot
     if (-not (Test-Path -LiteralPath $runsRoot)) {
         Write-Output "(no runs yet)"
         return
@@ -1171,6 +1366,7 @@ function Invoke-Runs {
         Write-Output "(no runs yet)"
         return
     }
+    $hostCache = @{}
     Write-Output ("{0,-21} {1,-10} {2,-8} {3,-10} {4}" -f 'RUN_ID', 'HOST', 'ENGINE', 'STATUS', 'PROMPT')
     foreach ($d in $dirs) {
         $reqPath = Join-Path $d.FullName 'request.json'
@@ -1187,6 +1383,10 @@ function Invoke-Runs {
                 if ($p.Length -gt 50) { $p = $p.Substring(0, 47) + '...' }
             }
             catch {}
+        }
+        if (-not (Test-Path -LiteralPath $exitPath)) {
+            # Runner jobs (-UseRunner, incl. -Background) are collected from runner\done on demand.
+            try { [void](Receive-RunnerResult -RunDir $d.FullName -HostCache $hostCache) } catch {}
         }
         $st = 'RUNNING'
         if (Test-Path -LiteralPath $exitPath) {
@@ -1211,13 +1411,19 @@ function Invoke-Wait {
         }
         $i++
     }
-    $runDir = Join-Path (Join-Path (Join-Path $script:BridgeRoot 'state') 'runs') $runId
+    $runDir = Join-Path (Get-RunsRoot) $runId
     if (-not (Test-Path -LiteralPath $runDir)) {
         throw "Run not found: $runId"
     }
     $exitPath = Join-Path $runDir 'exit.txt'
+    $runnerInfo = Read-RunnerInfo -RunDir $runDir
+    $hostCache = @{}
     $deadline = (Get-Date).AddSeconds($timeoutSec)
     while ((Get-Date) -lt $deadline) {
+        if (-not (Test-Path -LiteralPath $exitPath) -and $null -ne $runnerInfo) {
+            try { [void](Receive-RunnerResult -RunDir $runDir -RunnerInfo $runnerInfo -HostCache $hostCache) }
+            catch { Write-Warning "Runner result poll failed: $($_.Exception.Message)" }
+        }
         if (Test-Path -LiteralPath $exitPath) {
             Show-RunResult -RunId $runId -RunDir $runDir -JsonMode $false
             $code = 0
@@ -1236,12 +1442,17 @@ function Invoke-Logs {
         throw "Usage: pc logs <runId>"
     }
     $runId = $ArgsList[0]
-    $runDir = Join-Path (Join-Path (Join-Path $script:BridgeRoot 'state') 'runs') $runId
+    $runDir = Join-Path (Get-RunsRoot) $runId
     if (-not (Test-Path -LiteralPath $runDir)) {
         throw "Run not found: $runId"
     }
-    foreach ($name in @('request.json', 'exit.txt', 'stdout.json', 'stderr.log')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $runDir 'exit.txt'))) {
+        try { [void](Receive-RunnerResult -RunDir $runDir) }
+        catch { Write-Warning "Runner result poll failed: $($_.Exception.Message)" }
+    }
+    foreach ($name in @('request.json', 'runner.json', 'exit.txt', 'stdout.json', 'stderr.log')) {
         $p = Join-Path $runDir $name
+        if ($name -eq 'runner.json' -and -not (Test-Path -LiteralPath $p)) { continue }
         Write-Output "=== $name ==="
         if (Test-Path -LiteralPath $p) {
             Write-Output (Read-Utf8File -Path $p)
@@ -1309,23 +1520,39 @@ function Invoke-Ide {
         }
     }
 
-    $sshArg = "--ssh-host=$($resolved.Alias)"
+    $ideArgs = @(Get-IdeLaunchArgs -Alias $resolved.Alias -RemotePath $remotePath)
     if (-not [string]::IsNullOrWhiteSpace($exe)) {
         Write-Output "Launching Antigravity Connect over SSH -> $($resolved.Alias)"
         if (-not [string]::IsNullOrWhiteSpace($remotePath)) {
             Write-Output "Remote path: $remotePath"
         }
-        & $exe $sshArg
+        & $exe @ideArgs
         exit $LASTEXITCODE
     }
 
     Write-Output "Antigravity CLI ('antigravity') was not found on this machine."
     Write-Output "Install Antigravity or run manually:"
-    Write-Output "  antigravity $sshArg"
-    if (-not [string]::IsNullOrWhiteSpace($remotePath)) {
-        Write-Output "Remote path: $remotePath"
-    }
+    Write-Output "  antigravity $($ideArgs -join ' ')"
     Write-Output "Or in Antigravity UI, use: Create New Project > SSH Host... -> $($resolved.Alias)"
+}
+
+function Get-IdeLaunchArgs {
+    # Without a path: --ssh-host=<alias>. With a path: the VS Code-family remote folder URI
+    # (vscode-remote://ssh-remote+<alias>/<abs path>), each path segment percent-encoded.
+    param(
+        [Parameter(Mandatory = $true)][string]$Alias,
+        [string]$RemotePath = ''
+    )
+    Assert-SafeSshAlias -Alias $Alias
+    if ([string]::IsNullOrWhiteSpace($RemotePath)) {
+        return @("--ssh-host=$Alias")
+    }
+    $norm = $RemotePath -replace '\\', '/'
+    if (-not $norm.StartsWith('/')) {
+        throw "Remote path must be absolute (start with '/'): $RemotePath"
+    }
+    $encoded = (($norm -split '/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+    return @('--folder-uri', "vscode-remote://ssh-remote+$Alias$encoded")
 }
 
 function Get-RustDeskPasswordStorePath {
@@ -1376,9 +1603,47 @@ function New-RustDeskRandomPassword {
     }
 }
 
+function Test-IsWindowsHost {
+    return ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+}
+
+function Initialize-DpapiType {
+    if (-not ('System.Security.Cryptography.ProtectedData' -as [type])) {
+        Add-Type -AssemblyName System.Security
+    }
+}
+
+function Protect-RustDeskSecret {
+    # Windows: DPAPI (CurrentUser) -> "dpapi:<base64>". Other platforms: returned as-is (file is chmod 600).
+    param([AllowEmptyString()][string]$PlainText)
+    if ([string]::IsNullOrEmpty($PlainText) -or -not (Test-IsWindowsHost)) { return $PlainText }
+    if ($PlainText.StartsWith('dpapi:', [System.StringComparison]::Ordinal)) { return $PlainText }
+    Initialize-DpapiType
+    $bytes = (Get-Utf8NoBom).GetBytes($PlainText)
+    $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    return ('dpapi:' + [Convert]::ToBase64String($enc))
+}
+
+function Unprotect-RustDeskSecret {
+    param([AllowEmptyString()][string]$StoredValue)
+    if ([string]::IsNullOrEmpty($StoredValue) -or -not $StoredValue.StartsWith('dpapi:', [System.StringComparison]::Ordinal)) {
+        return $StoredValue
+    }
+    if (-not (Test-IsWindowsHost)) {
+        throw "RustDesk password store holds a DPAPI-encrypted value, which can only be decrypted on Windows by the same user."
+    }
+    Initialize-DpapiType
+    $enc = [Convert]::FromBase64String($StoredValue.Substring(6))
+    $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    return (Get-Utf8NoBom).GetString($bytes)
+}
+
 function Read-RustDeskPasswordStore {
+    # Returns plaintext passwords in memory. On Windows, a store that still holds plaintext values
+    # is rewritten once in DPAPI-encrypted form (automatic migration).
     $path = Get-RustDeskPasswordStorePath
     $passwords = [ordered]@{}
+    $needsMigration = $false
     if (Test-Path -LiteralPath $path) {
         $raw = Read-Utf8File -Path $path
         if (-not [string]::IsNullOrWhiteSpace($raw)) {
@@ -1391,7 +1656,11 @@ function Read-RustDeskPasswordStore {
                     if ($null -eq $val) { continue }
                     $pwVal = ''
                     if ($null -ne $val.PSObject.Properties['password'] -and $null -ne $val.password) {
-                        $pwVal = [string]$val.password
+                        $storedPw = [string]$val.password
+                        if (-not [string]::IsNullOrEmpty($storedPw) -and -not $storedPw.StartsWith('dpapi:', [System.StringComparison]::Ordinal)) {
+                            $needsMigration = $true
+                        }
+                        $pwVal = Unprotect-RustDeskSecret -StoredValue $storedPw
                     }
                     $updVal = ''
                     if ($null -ne $val.PSObject.Properties['updatedAt'] -and $null -ne $val.updatedAt) {
@@ -1410,20 +1679,48 @@ function Read-RustDeskPasswordStore {
             }
         }
     }
-    return [ordered]@{
+    $store = [ordered]@{
         version   = 1
         passwords = $passwords
     }
+    if ($needsMigration -and (Test-IsWindowsHost)) {
+        try {
+            Write-RustDeskPasswordStore -Store $store
+        }
+        catch {
+            Write-Warning "Failed to migrate RustDesk password store to DPAPI: $($_.Exception.Message)"
+        }
+    }
+    return $store
 }
 
 function Write-RustDeskPasswordStore {
+    # Takes plaintext passwords; on Windows each value is written DPAPI-encrypted ("dpapi:" prefix).
     param(
         [Parameter(Mandatory = $true)]
         [object]$Store
     )
     $path = Get-RustDeskPasswordStorePath
-    $json = $Store | ConvertTo-Json -Depth 6
+    $outPasswords = [ordered]@{}
+    foreach ($key in @($Store.passwords.Keys)) {
+        $entry = $Store.passwords[$key]
+        if ($null -eq $entry) { continue }
+        $outPasswords[$key] = [ordered]@{
+            password    = (Protect-RustDeskSecret -PlainText ([string]$entry['password']))
+            updatedAt   = [string]$entry['updatedAt']
+            provisioned = [bool]$entry['provisioned']
+        }
+    }
+    $outStore = [ordered]@{
+        version   = 1
+        passwords = $outPasswords
+    }
+    $json = $outStore | ConvertTo-Json -Depth 6
     Write-Utf8File -Path $path -Content ($json + "`n")
+    if (-not (Test-IsWindowsHost)) {
+        try { & chmod 600 -- $path 2>&1 | Out-Null } catch { Write-Warning "Failed to chmod 600 ${path}: $($_.Exception.Message)" }
+        return
+    }
     try {
         if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
             $userGrant = "$($env:USERNAME):(F)"
@@ -1517,7 +1814,7 @@ function Invoke-SshWithStdin {
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'ssh.exe'
-    $psi.Arguments = "-o BatchMode=yes -o ConnectTimeout=$ConnectTimeout $Alias " + (Quote-CmdArg $RemoteCommand)
+    $psi.Arguments = "-o BatchMode=yes -o ConnectTimeout=$ConnectTimeout $Alias " + (ConvertTo-WinArg -Value $RemoteCommand)
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
