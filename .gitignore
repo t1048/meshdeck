@@ -1,0 +1,16 @@
+# Local secrets & runtime configuration
+hub/token.txt
+hub/config.json
+bridge/dashboard/token.txt
+bridge/config/hosts.json
+OLD_PC_PROMPT.md
+
+# Local state & handoff artifacts
+bridge/state/
+handoff/
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.log
+*.bak

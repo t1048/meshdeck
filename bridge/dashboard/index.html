@@ -1,0 +1,3494 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PC Bridge Dashboard</title>
+<style>
+  :root {
+    --bg: #080c17;
+    --bg-elev: #0f1629;
+    --card: #131c31;
+    --card-alt: #0d1424;
+    --card-hover: #18233d;
+    --border: #23304d;
+    --border-bright: #364b78;
+    --text: #e8eef9;
+    --text-soft: #cbd5e1;
+    --muted: #8b9dc3;
+    --accent: #38bdf8;
+    --accent-strong: #0284c7;
+    --accent-bg: rgba(56, 189, 248, 0.13);
+    --linux: #a3e635;
+    --linux-bg: rgba(163, 230, 53, 0.13);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
+    --err: #f87171;
+    --err-bg: rgba(248, 113, 113, 0.14);
+    --mono: "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif;
+    --radius: 12px;
+    --radius-sm: 8px;
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    font-family: var(--sans);
+    background: radial-gradient(ellipse 80% 50% at 85% -10%, rgba(56, 189, 248, 0.12), transparent 60%),
+                radial-gradient(ellipse 60% 45% at 10% 0%, rgba(99, 102, 241, 0.08), transparent 55%),
+                var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .hidden { display: none !important; }
+  .mono { font-family: var(--mono); font-size: 0.82rem; }
+  .muted { color: var(--muted); }
+
+  /* Topbar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(11, 16, 30, 0.88);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .topbar-inner {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 10px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .brand-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 1.08rem;
+    font-weight: 800;
+    letter-spacing: 0.01em;
+    color: var(--text);
+  }
+
+  .status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 10px var(--ok);
+    flex-shrink: 0;
+  }
+  .status-dot.offline {
+    background: var(--err);
+    box-shadow: 0 0 10px var(--err);
+  }
+  .status-dot.warn {
+    background: var(--warn);
+    box-shadow: 0 0 8px var(--warn);
+  }
+
+  .topbar-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .topbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .last-updated {
+    font-size: 0.74rem;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+
+  /* Pending Banner */
+  .pending-banner {
+    background: linear-gradient(90deg, rgba(251, 191, 36, 0.14) 0%, rgba(251, 191, 36, 0.06) 100%);
+    border-bottom: 1px solid rgba(251, 191, 36, 0.4);
+  }
+  .pending-banner-inner {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 9px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 0.85rem;
+  }
+  .pending-banner-msg {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    color: #fef3c7;
+    font-weight: 600;
+  }
+  .pending-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Main Container & Navigation */
+  .container {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 18px 20px 56px;
+  }
+
+  .main-nav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0;
+  }
+
+  .nav-tab {
+    position: relative;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 8px 8px 0 0;
+    color: var(--muted);
+    padding: 10px 16px;
+    font-size: 0.9rem;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+  }
+  .nav-tab:hover {
+    color: var(--text);
+    background: rgba(56, 189, 248, 0.06);
+  }
+  .nav-tab.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+    background: rgba(56, 189, 248, 0.08);
+  }
+  .nav-count {
+    font-size: 0.72rem;
+    font-family: var(--mono);
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(139, 157, 195, 0.14);
+    color: var(--muted);
+  }
+  .nav-tab.active .nav-count {
+    background: var(--accent-bg);
+    color: var(--accent);
+  }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    border: 1px solid transparent;
+    white-space: nowrap;
+    line-height: 1.45;
+  }
+  .badge-ok { background: var(--ok-bg); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
+  .badge-warn { background: var(--warn-bg); color: var(--warn); border-color: rgba(251, 191, 36, 0.38); }
+  .badge-err { background: var(--err-bg); color: var(--err); border-color: rgba(248, 113, 113, 0.38); }
+  .badge-info { background: var(--accent-bg); color: var(--accent); border-color: rgba(56, 189, 248, 0.35); }
+  .badge-linux { background: var(--linux-bg); color: var(--linux); border-color: rgba(163, 230, 53, 0.35); }
+  .badge-muted { background: rgba(139, 157, 195, 0.12); color: var(--muted); border-color: var(--border); }
+
+  /* Buttons & Inputs */
+  button, .btn-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-bright);
+    background: #1a2540;
+    color: var(--text);
+    padding: 7px 13px;
+    font-family: var(--sans);
+    font-size: 0.82rem;
+    font-weight: 600;
+    text-decoration: none;
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.05s ease, opacity 0.14s ease;
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled), .btn-link:hover {
+    background: #233257;
+    border-color: var(--accent);
+  }
+  button:active:not(:disabled), .btn-link:active { transform: translateY(1px); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .btn-primary {
+    background: var(--accent-strong);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: #0369a1;
+    border-color: #7dd3fc;
+  }
+  .btn-linux {
+    background: var(--linux-bg);
+    border-color: rgba(163, 230, 53, 0.45);
+    color: var(--linux);
+  }
+  .btn-linux:hover:not(:disabled) {
+    background: rgba(163, 230, 53, 0.22);
+    border-color: var(--linux);
+  }
+  .btn-warn {
+    background: var(--warn-bg);
+    border-color: rgba(251, 191, 36, 0.55);
+    color: var(--warn);
+  }
+  .btn-warn:hover:not(:disabled) {
+    background: rgba(251, 191, 36, 0.24);
+    border-color: var(--warn);
+  }
+  .btn-danger {
+    background: var(--err-bg);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fca5a5;
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.25);
+    border-color: var(--err);
+  }
+  .btn-ghost {
+    background: transparent;
+    border-color: var(--border);
+    color: var(--text-soft);
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.08);
+    border-color: var(--border-bright);
+    color: var(--text);
+  }
+  .btn-sm {
+    padding: 5px 10px;
+    font-size: 0.77rem;
+  }
+  .btn-xs {
+    padding: 4px 8px;
+    font-size: 0.74rem;
+  }
+  .btn-copied {
+    background: var(--ok-bg) !important;
+    border-color: var(--ok) !important;
+    color: var(--ok) !important;
+  }
+
+  input[type="text"],
+  input[type="password"],
+  select,
+  textarea {
+    background: var(--card-alt);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    font-family: var(--mono);
+    font-size: 0.83rem;
+    outline: none;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+  select { font-family: var(--sans); }
+  textarea { width: 100%; resize: vertical; min-height: 70px; }
+  input:focus, select:focus, textarea:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.14);
+  }
+
+  /* Cards & Panels */
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 18px;
+    box-shadow: var(--shadow);
+  }
+  .panel-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .panel-title {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Fleet Grid */
+  .fleet-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+
+  .pc-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: var(--shadow);
+    transition: border-color 0.16s ease, transform 0.16s ease;
+  }
+  .pc-card:hover {
+    border-color: var(--border-bright);
+  }
+  .pc-card.is-offline {
+    border-color: rgba(248, 113, 113, 0.3);
+  }
+
+  .pc-card-head {
+    padding: 15px 16px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .pc-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .pc-card-id-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .pc-card-id {
+    font-family: var(--mono);
+    font-size: 1rem;
+    font-weight: 800;
+    color: var(--text);
+  }
+  .pc-card-sub {
+    margin-top: 6px;
+    font-size: 0.79rem;
+    color: var(--muted);
+    font-family: var(--mono);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    word-break: break-all;
+  }
+  .probe-inline {
+    margin-top: 6px;
+    font-size: 0.74rem;
+    font-family: var(--mono);
+    color: var(--accent);
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 6px;
+    padding: 4px 8px;
+  }
+
+  /* Quota Section inside PC Card */
+  .pc-quota {
+    padding: 12px 16px;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: rgba(9, 13, 24, 0.35);
+  }
+  .pc-quota-title {
+    font-size: 0.71rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  .quota-row {
+    display: grid;
+    grid-template-columns: 58px 86px 1fr;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.78rem;
+  }
+  .quota-eng {
+    font-family: var(--mono);
+    font-weight: 700;
+    color: var(--text-soft);
+  }
+  .quota-bars {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .qbar-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 102px;
+    flex: 1;
+  }
+  .qbar-lbl {
+    font-size: 0.7rem;
+    color: var(--muted);
+    font-family: var(--mono);
+    width: 28px;
+    flex-shrink: 0;
+  }
+  .qbar-track {
+    flex: 1;
+    height: 6px;
+    background: #1b2640;
+    border-radius: 999px;
+    overflow: hidden;
+    min-width: 36px;
+  }
+  .qbar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .qbar-fill.ok { background: var(--ok); }
+  .qbar-fill.warn { background: var(--warn); }
+  .qbar-fill.err { background: var(--err); }
+  .qbar-pct {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--text-soft);
+    width: 32px;
+    text-align: right;
+    flex-shrink: 0;
+  }
+  .quota-empty {
+    font-size: 0.78rem;
+    color: var(--muted);
+    padding: 4px 0;
+  }
+
+  /* Card Footer Actions */
+  .pc-card-foot {
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--card-alt);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .pc-card-foot .spacer {
+    flex: 1;
+  }
+
+  /* Recent Jobs Strip on Home */
+  .recent-strip {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 18px;
+  }
+  .recent-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .recent-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--card-alt);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+  .recent-item:hover {
+    border-color: var(--accent);
+    background: var(--card-hover);
+  }
+  .recent-item-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* Jobs & Logs Tab */
+  .launcher-grid {
+    display: grid;
+    grid-template-columns: 180px 160px 1fr;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .field label {
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .field .req { color: var(--err); margin-left: 2px; }
+  .launcher-prompt-row {
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+  }
+  .launcher-prompt-row .field { flex: 1; }
+
+  .jobs-split {
+    display: grid;
+    grid-template-columns: minmax(300px, 390px) 1fr;
+    gap: 16px;
+    align-items: start;
+  }
+
+  .runs-pane {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .pane-head {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card-alt);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .pane-head-title {
+    font-size: 0.88rem;
+    font-weight: 700;
+  }
+  .runs-list {
+    max-height: 540px;
+    overflow-y: auto;
+  }
+  .run-row {
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    transition: background 0.12s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .run-row:last-child { border-bottom: none; }
+  .run-row:hover { background: rgba(56, 189, 248, 0.06); }
+  .run-row.selected {
+    background: rgba(56, 189, 248, 0.13);
+    border-left: 3px solid var(--accent);
+    padding-left: 11px;
+  }
+  .run-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .run-row-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.76rem;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+
+  .log-pane {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-height: 460px;
+  }
+  .log-subtabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 14px 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--card-alt);
+  }
+  .log-tab {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 6px 6px 0 0;
+    padding: 7px 12px;
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .log-tab:hover { color: var(--text); background: rgba(255,255,255,0.03); }
+  .log-tab.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+  .log-body-wrap {
+    padding: 14px;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .log-pre {
+    margin: 0;
+    flex: 1;
+    min-height: 340px;
+    max-height: 520px;
+    overflow: auto;
+    background: #060a14;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    color: #dbeafe;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .empty-state {
+    padding: 36px 20px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.86rem;
+  }
+
+  /* Settings & Commands Tab */
+  .url-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .url-card {
+    background: var(--card-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .url-card-info {
+    min-width: 0;
+  }
+  .url-card-lbl {
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .url-card-val {
+    font-family: var(--mono);
+    font-size: 0.83rem;
+    color: var(--text);
+    word-break: break-all;
+  }
+
+  .code-row {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+  }
+  pre.code-box {
+    margin: 0;
+    flex: 1;
+    min-width: 0;
+    background: #060a14;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 9px 12px;
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    color: #dbeafe;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+
+  .cmd-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+    gap: 10px;
+  }
+  .cmd-card {
+    background: var(--card-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .cmd-desc {
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+  }
+
+  details.fold {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-bottom: 14px;
+    overflow: hidden;
+  }
+  details.fold > summary {
+    padding: 14px 18px;
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-weight: 700;
+    font-size: 0.92rem;
+    user-select: none;
+  }
+  details.fold > summary::-webkit-details-marker { display: none; }
+  details.fold > summary .caret {
+    color: var(--muted);
+    transition: transform 0.15s ease;
+    display: inline-block;
+    margin-right: 8px;
+  }
+  details.fold[open] > summary .caret { transform: rotate(90deg); }
+  .fold-body {
+    padding: 16px 18px 18px;
+    border-top: 1px solid var(--border);
+  }
+
+  details.sub-fold {
+    margin-top: 10px;
+    border-top: 1px dashed var(--border);
+    padding-top: 9px;
+  }
+  details.sub-fold > summary {
+    cursor: pointer;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--muted);
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    user-select: none;
+  }
+  details.sub-fold > summary::-webkit-details-marker { display: none; }
+  details.sub-fold > summary::before {
+    content: "▸";
+    display: inline-block;
+    transition: transform 0.14s ease;
+  }
+  details.sub-fold[open] > summary::before { transform: rotate(90deg); }
+  details.sub-fold > summary:hover { color: var(--text); }
+  .sub-fold-body { margin-top: 10px; }
+
+  .alert {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 0.83rem;
+    border: 1px solid transparent;
+  }
+  .alert-ok { background: var(--ok-bg); border-color: rgba(52, 211, 153, 0.4); color: #a7f3d0; }
+  .alert-err { background: var(--err-bg); border-color: rgba(248, 113, 113, 0.4); color: #fecaca; }
+  .alert-warn { background: var(--warn-bg); border-color: rgba(251, 191, 36, 0.4); color: #fde68a; }
+
+  /* Modal (Add PC Wizard) */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgba(4, 7, 15, 0.72);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+  }
+  .modal {
+    width: 100%;
+    max-width: 760px;
+    max-height: 90vh;
+    background: var(--bg-elev);
+    border: 1px solid var(--border-bright);
+    border-radius: 16px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-head {
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--card);
+  }
+  .modal-title {
+    margin: 0;
+    font-size: 1.05rem;
+    font-weight: 800;
+  }
+  .modal-body {
+    padding: 18px 20px 22px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .os-toggle {
+    display: inline-flex;
+    background: var(--card-alt);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 3px;
+    gap: 4px;
+    margin-bottom: 10px;
+  }
+  .os-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 14px;
+    font-size: 0.82rem;
+    font-weight: 700;
+    border-radius: 6px;
+  }
+  .os-btn.active-linux {
+    background: var(--linux-bg);
+    border-color: rgba(163, 230, 53, 0.45);
+    color: var(--linux);
+  }
+  .os-btn.active-win {
+    background: var(--accent-bg);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: var(--accent);
+  }
+
+  .wizard-step {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .wizard-step.highlight {
+    border-color: rgba(251, 191, 36, 0.55);
+    background: linear-gradient(180deg, rgba(251, 191, 36, 0.06) 0%, var(--card) 100%);
+  }
+  .wizard-step.done {
+    border-color: rgba(52, 211, 153, 0.5);
+    background: linear-gradient(180deg, rgba(52, 211, 153, 0.06) 0%, var(--card) 100%);
+  }
+  .step-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .step-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.92rem;
+    font-weight: 700;
+  }
+  .step-num {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.75rem;
+    font-weight: 800;
+    background: var(--accent-bg);
+    color: var(--accent);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+  }
+
+  .pending-waiting {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border-bright);
+    background: rgba(8, 12, 23, 0.5);
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+  .pending-card {
+    background: var(--card-alt);
+    border: 1px solid rgba(251, 191, 36, 0.42);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    margin-bottom: 8px;
+  }
+  .pending-card:last-child { margin-bottom: 0; }
+  .pending-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .pending-meta strong {
+    color: var(--text);
+    font-family: var(--mono);
+    margin-left: 4px;
+  }
+  .pending-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* Slide-Over PC Detail Drawer */
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 85;
+    background: rgba(4, 7, 15, 0.62);
+    backdrop-filter: blur(3px);
+    display: flex;
+    justify-content: flex-end;
+  }
+  .drawer {
+    width: 100%;
+    max-width: 460px;
+    height: 100%;
+    background: var(--bg-elev);
+    border-left: 1px solid var(--border-bright);
+    box-shadow: -16px 0 48px rgba(0, 0, 0, 0.5);
+    display: flex;
+    flex-direction: column;
+  }
+  .drawer-head {
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .drawer-body {
+    padding: 18px 20px 28px;
+    overflow-y: auto;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .kv-list {
+    display: grid;
+    grid-template-columns: 110px 1fr;
+    gap: 8px 12px;
+    font-size: 0.83rem;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kv-k { color: var(--muted); font-weight: 600; font-size: 0.78rem; }
+  .kv-v { font-family: var(--mono); color: var(--text); word-break: break-all; }
+
+  .drawer-section-title {
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-bottom: 6px;
+  }
+
+  /* Toast Notifications */
+  .toast-container {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    z-index: 120;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 380px;
+    pointer-events: none;
+  }
+  .toast {
+    pointer-events: auto;
+    background: #141f38;
+    border: 1px solid var(--border-bright);
+    border-left: 4px solid var(--accent);
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 0.83rem;
+    color: var(--text);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+    animation: toastIn 0.18s ease-out;
+  }
+  .toast.ok { border-left-color: var(--ok); }
+  .toast.warn { border-left-color: var(--warn); }
+  .toast.err { border-left-color: var(--err); }
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  @media (max-width: 900px) {
+    .fleet-grid { grid-template-columns: 1fr; }
+    .launcher-grid { grid-template-columns: 1fr; }
+    .launcher-prompt-row { flex-direction: column; align-items: stretch; }
+    .jobs-split { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Compact Topbar -->
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand-group">
+      <div class="brand">
+        <span id="connDot" class="status-dot offline"></span>
+        <span>PC Bridge</span>
+      </div>
+      <div class="topbar-pills">
+        <span id="fleetSummaryPill" class="badge badge-muted">稼働 -/- 台</span>
+        <span id="authStatusBadge" class="badge badge-muted">確認中...</span>
+        <span id="lastUpdatedText" class="last-updated"></span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" id="refreshBtn" class="btn-sm btn-ghost">更新</button>
+      <button type="button" id="refreshQuotaBtn" class="btn-sm">クォータ再取得</button>
+      <button type="button" id="openAddModalBtn" class="btn-sm btn-primary">+ PC を追加</button>
+    </div>
+  </div>
+</header>
+
+<!-- Conditional 1-line Pending Banner -->
+<div id="pendingBanner" class="pending-banner hidden">
+  <div class="pending-banner-inner">
+    <div class="pending-banner-msg">
+      <span id="pendingBannerText"></span>
+    </div>
+    <div class="pending-banner-actions">
+      <button type="button" id="bannerApproveBtn" class="btn-xs btn-primary">確認して承認</button>
+      <button type="button" id="bannerDismissBtn" class="btn-xs btn-danger">却下</button>
+    </div>
+  </div>
+</div>
+
+<!-- Main Content -->
+<main class="container">
+  <!-- 3-Tab Navigation -->
+  <nav class="main-nav" role="tablist" aria-label="メインナビゲーション">
+    <button type="button" id="navFleet" class="nav-tab active" role="tab" aria-selected="true">
+      <span>フリート</span>
+      <span id="navFleetCount" class="nav-count">0</span>
+    </button>
+    <button type="button" id="navJobs" class="nav-tab" role="tab" aria-selected="false">
+      <span>ジョブ &amp; ログ</span>
+      <span id="navJobsCount" class="nav-count">0</span>
+    </button>
+    <button type="button" id="navSettings" class="nav-tab" role="tab" aria-selected="false">
+      <span>コマンド &amp; 設定</span>
+    </button>
+  </nav>
+
+  <!-- TAB 1: Fleet (Default Home) -->
+  <section id="tabFleet" role="tabpanel">
+    <div id="fleetGrid" class="fleet-grid"></div>
+
+    <!-- Compact Recent Jobs Strip -->
+    <div class="recent-strip">
+      <div class="panel-header" style="margin-bottom: 10px;">
+        <h2 class="panel-title" style="font-size: 0.92rem;">最近のジョブ（最新 3 件）</h2>
+        <button type="button" id="viewAllJobsBtn" class="btn-xs btn-ghost">すべて見る →</button>
+      </div>
+      <div id="recentJobsStrip" class="recent-list"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: Jobs & Logs -->
+  <section id="tabJobs" class="hidden" role="tabpanel">
+    <!-- Read-Only Agent Launcher Card -->
+    <div class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">
+          <span>エージェント委譲</span>
+          <span class="badge badge-ok">読み取り専用（安全モード）</span>
+        </h2>
+        <span id="launcherAuthHint" class="muted" style="font-size: 0.78rem;"></span>
+      </div>
+      <form id="runStartForm">
+        <div class="launcher-grid">
+          <div class="field">
+            <label for="runTargetHost">対象 PC</label>
+            <select id="runTargetHost">
+              <option value="auto">auto（自動選択）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="runEngine">エンジン</label>
+            <select id="runEngine">
+              <option value="auto">auto</option>
+              <option value="claude">claude</option>
+              <option value="agy">agy</option>
+              <option value="cursor">cursor</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="runCwd">作業ディレクトリ（任意）</label>
+            <input type="text" id="runCwd" placeholder="例: ~/projects/app または C:\Users\..." autocomplete="off">
+          </div>
+        </div>
+        <div class="launcher-prompt-row">
+          <div class="field">
+            <label for="runPrompt">プロンプト<span class="req">*</span></label>
+            <input type="text" id="runPrompt" placeholder="例: git status と直近 5 件のコミットを要約して" autocomplete="off">
+          </div>
+          <button type="submit" id="runStartBtn" class="btn-primary">読み取り専用で実行</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- 2-Pane Runs List + Log Viewer -->
+    <div class="jobs-split">
+      <div class="runs-pane">
+        <div class="pane-head">
+          <span class="pane-head-title">実行履歴</span>
+          <button type="button" id="refreshRunsBtn" class="btn-xs btn-ghost">再読込</button>
+        </div>
+        <div id="runsList" class="runs-list"></div>
+      </div>
+
+      <div class="log-pane">
+        <div class="pane-head">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0;">
+            <span id="logRunTitle" class="pane-head-title mono">ログビューアー</span>
+            <span id="logRunMeta" class="muted" style="font-size: 0.78rem;"></span>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button type="button" id="reloadLogBtn" class="btn-xs btn-ghost hidden">再読込</button>
+            <button type="button" id="copyLogBtn" class="btn-xs hidden">コピー</button>
+          </div>
+        </div>
+        <div id="logSubtabs" class="log-subtabs hidden">
+          <button type="button" id="logTabStdout" class="log-tab active">stdout</button>
+          <button type="button" id="logTabStderr" class="log-tab">stderr</button>
+          <button type="button" id="logTabRequest" class="log-tab">request.json</button>
+        </div>
+        <div class="log-body-wrap">
+          <div id="logTruncatedAlert" class="alert alert-warn hidden" style="margin-top:0;">
+            出力が上限サイズ（128 KB）を超えたため末尾を切り詰めて表示しています。完全なログはハブ PC の bridge/state/runs/ を確認してください。
+          </div>
+          <div id="logEmptyState" class="empty-state">左の一覧からジョブを選択するとログを表示します</div>
+          <pre id="logContentPre" class="log-pre hidden"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: Commands & Settings -->
+  <section id="tabSettings" class="hidden" role="tabpanel">
+    <!-- Connection & Auth -->
+    <div class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">ハブ接続情報 &amp; 認証</h2>
+        <span id="settingsAuthNote" class="muted" style="font-size: 0.8rem;"></span>
+      </div>
+      <div class="url-grid">
+        <div class="url-card">
+          <div class="url-card-info">
+            <div class="url-card-lbl">LAN URL</div>
+            <div id="lanUrlVal" class="url-card-val">http://&lt;HUB_LAN_IP&gt;:8766/</div>
+          </div>
+          <button type="button" id="copyLanUrlBtn" class="btn-xs">コピー</button>
+        </div>
+        <div class="url-card">
+          <div class="url-card-info">
+            <div class="url-card-lbl">Tailscale URL</div>
+            <div id="tsUrlVal" class="url-card-val">http://&lt;TAILSCALE_HOST&gt;:8766/</div>
+          </div>
+          <button type="button" id="copyTsUrlBtn" class="btn-xs">コピー</button>
+        </div>
+      </div>
+
+      <div id="remoteTokenSection" class="hidden" style="padding-top: 10px; border-top: 1px solid var(--border);">
+        <div style="font-size:0.82rem; font-weight:600; margin-bottom:6px;">リモート操作用トークン認証</div>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+          <input type="password" id="tokenInput" placeholder="ハブ PC の token.txt の値を入力" autocomplete="off" style="min-width:260px;">
+          <button type="button" id="saveTokenBtn" class="btn-sm btn-primary">認証する</button>
+          <button type="button" id="clearTokenBtn" class="btn-sm btn-ghost">クリア</button>
+        </div>
+      </div>
+
+      <details id="localTokenDetails" class="sub-fold hidden">
+        <summary>ローカル接続情報（他端末から操作する場合のトークン確認）</summary>
+        <div class="sub-fold-body">
+          <div class="code-row">
+            <pre id="localTokenPre" class="code-box"></pre>
+            <button type="button" id="copyLocalTokenBtn" class="btn-xs">コピー</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <!-- Quick CLI Commands -->
+    <div class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">よく使う <code>pc</code> CLI コマンド</h2>
+      </div>
+      <div id="cmdGrid" class="cmd-grid"></div>
+    </div>
+
+    <!-- Collapsible Manual Add Host & Peer Key -->
+    <details class="fold" id="manualConfigDetails">
+      <summary>
+        <span><span class="caret">▸</span>手動で PC を追加 / 既存 PC の公開鍵を登録（詳細設定）</span>
+        <span class="badge badge-muted">手動運用</span>
+      </summary>
+      <div class="fold-body">
+        <h3 style="margin:0 0 10px; font-size:0.9rem;">hosts.json へ手動追加・更新</h3>
+        <form id="manualAddForm">
+          <div class="form-grid">
+            <div class="field">
+              <label for="fHostId">Host ID<span class="req">*</span></label>
+              <input type="text" id="fHostId" placeholder="例: mint-note" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="fPlatform">Platform<span class="req">*</span></label>
+              <select id="fPlatform">
+                <option value="linux">linux</option>
+                <option value="windows">windows</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="fUser">SSH ユーザー名<span class="req">*</span></label>
+              <input type="text" id="fUser" placeholder="例: your-user" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="fLan">LAN IP</label>
+              <input type="text" id="fLan" placeholder="例: 192.0.2.10" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="fTailscale">Tailscale ホスト名</label>
+              <input type="text" id="fTailscale" placeholder="例: mint-note" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="fHostname">Hostname（任意）</label>
+              <input type="text" id="fHostname" placeholder="例: mint-laptop" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="fMac">MAC アドレス（WoL 用・任意）</label>
+              <input type="text" id="fMac" placeholder="例: AA:BB:CC:DD:EE:FF" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="fOs">OS 表示名（任意）</label>
+              <input type="text" id="fOs" placeholder="例: Linux Mint Xfce" autocomplete="off">
+            </div>
+          </div>
+          <div class="field" style="margin-top:10px;">
+            <label for="fPubKey">SSH 公開鍵（任意・逆方向 SSH 用）</label>
+            <textarea id="fPubKey" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea>
+          </div>
+          <div style="margin-top:10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <button type="submit" id="manualAddBtn" class="btn-primary btn-sm">ホストを保存</button>
+            <button type="button" id="manualAddResetBtn" class="btn-ghost btn-sm">リセット</button>
+            <span id="manualAddHint" class="muted" style="font-size:0.78rem;"></span>
+          </div>
+          <div id="manualAddAlert" class="alert hidden"></div>
+        </form>
+
+        <hr style="border:0; border-top:1px solid var(--border); margin:18px 0;">
+
+        <h3 style="margin:0 0 10px; font-size:0.9rem;">既存 PC の SSH 公開鍵を個別登録</h3>
+        <div class="form-grid" style="margin-bottom:8px;">
+          <div class="field">
+            <label for="peerHostSelect">対象ホスト</label>
+            <select id="peerHostSelect"></select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="peerPubInput">対象 PC の SSH 公開鍵（id_ed25519_bridge.pub）</label>
+          <textarea id="peerPubInput" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea>
+        </div>
+        <div style="margin-top:8px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <button type="button" id="submitPeerKeyBtn" class="btn-sm">公開鍵を保存</button>
+          <span id="peerKeyHint" class="muted" style="font-size:0.78rem;"></span>
+        </div>
+        <div id="peerKeyAlert" class="alert hidden"></div>
+        <div id="peerKeyRegWrap" class="hidden" style="margin-top:10px;">
+          <div style="font-size:0.78rem; color:var(--muted); margin-bottom:4px;">逆方向 SSH を許可する管理者 PowerShell コマンド:</div>
+          <div class="code-row">
+            <pre id="peerKeyRegCmd" class="code-box"></pre>
+            <button type="button" id="copyPeerKeyRegBtn" class="btn-xs">コピー</button>
+          </div>
+        </div>
+
+        <hr style="border:0; border-top:1px solid var(--border); margin:18px 0;">
+
+        <h3 style="margin:0 0 6px; font-size:0.9rem;">ハブ PC の公開鍵（new-pc.pub）</h3>
+        <div class="code-row">
+          <pre id="hubPubKeyPre" class="code-box">(読み込み中...)</pre>
+          <button type="button" id="copyHubPubKeyBtn" class="btn-xs">コピー</button>
+        </div>
+      </div>
+    </details>
+  </section>
+</main>
+
+<!-- Add PC 3-Step Wizard Modal -->
+<div id="addPcBackdrop" class="backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="addModalTitle">
+  <div class="modal">
+    <div class="modal-head">
+      <h2 id="addModalTitle" class="modal-title">+ PC を追加（3 ステップ）</h2>
+      <button type="button" id="closeAddModalBtn" class="btn-xs btn-ghost" aria-label="閉じる">✕</button>
+    </div>
+    <div class="modal-body">
+      <!-- Step 1 -->
+      <div class="wizard-step">
+        <div class="step-head">
+          <div class="step-title">
+            <span class="step-num">1</span>
+            <span>追加したい PC で初回セットアップを実行</span>
+          </div>
+          <div class="os-toggle" role="tablist">
+            <button type="button" id="wizardOsLinux" class="os-btn active-linux">Linux (Mint / Ubuntu)</button>
+            <button type="button" id="wizardOsWindows" class="os-btn">Windows</button>
+          </div>
+        </div>
+
+        <div id="wizardStep1Desc" class="muted" style="font-size:0.82rem; margin-bottom:8px;">
+          追加したい Linux PC のターミナルで以下の 1 行を実行してください。導入からこのハブへの登録通知まで 1 回で完結します。
+        </div>
+        <div class="code-row">
+          <pre id="wizardOneLiner" class="code-box"></pre>
+          <button type="button" id="copyWizardOneLinerBtn" class="btn-sm btn-primary">コピー</button>
+        </div>
+
+        <details class="sub-fold">
+          <summary>別 LAN 等で初回登録が届かなかった場合（後から再送信 / 手動ダウンロード）</summary>
+          <div class="sub-fold-body">
+            <div id="wizardLinuxFallback">
+              <div class="muted" style="font-size:0.79rem; margin-bottom:6px;">
+                導入済みスクリプトからハブへ登録情報のみ再送信できます（Tailscale 接続後は <code id="wizardTsHintUrl">http://&lt;TAILSCALE_HOST&gt;:8766</code> も指定可）。
+              </div>
+              <div class="code-row" style="margin-bottom:10px;">
+                <pre id="wizardLinuxReportCmd" class="code-box"></pre>
+                <button type="button" id="copyWizardReportCmdBtn" class="btn-xs">コピー</button>
+              </div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+              <a class="btn-link btn-xs" href="/download/bridge-setup.zip" download>bridge-setup.zip をダウンロード</a>
+              <a class="btn-link btn-xs" href="/download/new-pc.pub" download>new-pc.pub をダウンロード</a>
+              <span id="wizardZipMeta" class="muted mono" style="font-size:0.74rem;"></span>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- Step 2 -->
+      <div id="wizardStep2" class="wizard-step">
+        <div class="step-head">
+          <div class="step-title">
+            <span class="step-num">2</span>
+            <span>検出された PC を承認（自動検出）</span>
+          </div>
+          <span id="wizardPendingBadge" class="badge badge-muted">待機中</span>
+        </div>
+        <div id="wizardPendingContainer"></div>
+        <div id="wizardPendingAlert" class="alert hidden"></div>
+      </div>
+
+      <!-- Step 3 -->
+      <div id="wizardStep3" class="wizard-step">
+        <div class="step-head">
+          <div class="step-title">
+            <span class="step-num">3</span>
+            <span>登録完了・今すぐ確認</span>
+          </div>
+          <span id="wizardStep3Badge" class="badge badge-muted">承認後に有効化</span>
+        </div>
+        <div id="wizardStep3Body"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Slide-Over PC Detail Drawer -->
+<div id="detailDrawerBackdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drawerHostTitle">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span id="drawerStatusDot" class="status-dot"></span>
+        <h2 id="drawerHostTitle" class="modal-title mono">host</h2>
+      </div>
+      <button type="button" id="closeDrawerBtn" class="btn-xs btn-ghost" aria-label="閉じる">✕</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </div>
+</div>
+
+<!-- Toast Container -->
+<div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN_STORAGE_KEY = "pc_bridge_dashboard_token";
+  var LEGACY_TOKEN_KEY = "pc_bridge_token";
+  var POLL_INTERVAL_MS = 15000;
+
+  var QUICK_COMMANDS = [
+    { desc: "全ホストの接続・状態を確認", cmd: "pc status" },
+    { desc: "対象 PC へ SSH 接続", cmd: "pc sh <host-id>" },
+    { desc: "Linux ホストを Antigravity Remote SSH で開く", cmd: "pc ide <linux-host>" },
+    { desc: "全ホストのクォータを最新取得", cmd: "pc quota -Fresh" },
+    { desc: "対象 PC へ読み取り専用エージェントを実行", cmd: 'pc agent <host-id> -Engine claude -Prompt "..."' },
+    { desc: "対象 PC へファイルを送信", cmd: "pc push" },
+    { desc: "対象 PC の GUI（RustDesk 等）を起動", cmd: "pc gui <host-id>" },
+    { desc: "対象 PC へ Wake-on-LAN パケットを送信", cmd: "pc wake <host-id>" }
+  ];
+
+  var state = {
+    token: "",
+    isLocal: false,
+    authorized: false,
+    lanUrl: "",
+    tailscaleUrl: "",
+    hosts: [],
+    pendingHosts: [],
+    capabilities: [],
+    runs: [],
+    activeTab: "fleet",
+    wizardOs: "linux",
+    pendingDraftIds: {},
+    lastPendingSig: "",
+    lastApproved: null,
+    selectedRunId: null,
+    selectedRunDetail: null,
+    activeLogTab: "stdout",
+    drawerHostId: null,
+    probeResults: {},
+    pollTimer: null
+  };
+
+  function el(id) {
+    return document.getElementById(id);
+  }
+
+  function clearNode(node) {
+    if (node) node.textContent = "";
+  }
+
+  function formatBytes(bytes) {
+    if (bytes === null || bytes === undefined || isNaN(bytes)) return "-";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function formatTime(iso) {
+    if (!iso) return "-";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    var p = function (n) { return n < 10 ? "0" + n : "" + n; };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) +
+      " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
+  function formatTimeShort(iso) {
+    if (!iso) return "-";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    var p = function (n) { return n < 10 ? "0" + n : "" + n; };
+    return p(d.getMonth() + 1) + "/" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
+  function showToast(msg, type) {
+    var box = el("toastContainer");
+    if (!box) return;
+    var t = document.createElement("div");
+    t.className = "toast " + (type || "info");
+    t.textContent = msg;
+    var remove = function () {
+      if (t.parentNode) t.parentNode.removeChild(t);
+    };
+    t.addEventListener("click", remove);
+    box.appendChild(t);
+    setTimeout(remove, 4200);
+  }
+
+  function showAlert(node, type, msg) {
+    if (!node) return;
+    node.className = "alert alert-" + type;
+    node.textContent = msg;
+    node.classList.remove("hidden");
+  }
+
+  function hideAlert(node) {
+    if (!node) return;
+    node.classList.add("hidden");
+    node.textContent = "";
+  }
+
+  function copyText(text, btn, toastMsg) {
+    var done = function () {
+      if (btn) {
+        var orig = btn.getAttribute("data-orig-text") || btn.textContent;
+        btn.setAttribute("data-orig-text", orig);
+        btn.textContent = "コピー済";
+        btn.classList.add("btn-copied");
+        setTimeout(function () {
+          btn.textContent = orig;
+          btn.classList.remove("btn-copied");
+        }, 1400);
+      }
+      if (toastMsg !== false) {
+        showToast(toastMsg || "クリップボードにコピーしました", "ok");
+      }
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done).catch(function () {
+        fallbackCopy(text, done);
+      });
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, done) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (e) {}
+    document.body.removeChild(ta);
+    if (done) done();
+  }
+
+  function loadInitialToken() {
+    try {
+      var params = new URLSearchParams(window.location.search);
+      var qTok = params.get("token");
+      if (qTok && qTok.trim()) {
+        state.token = qTok.trim();
+        localStorage.setItem(TOKEN_STORAGE_KEY, state.token);
+        return;
+      }
+      var stored = localStorage.getItem(TOKEN_STORAGE_KEY) || localStorage.getItem(LEGACY_TOKEN_KEY);
+      if (stored && stored.trim()) {
+        state.token = stored.trim();
+      }
+    } catch (e) {}
+  }
+
+  function buildHeaders(extra) {
+    var h = {};
+    if (extra) {
+      Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
+    }
+    if (state.token) {
+      h["X-Bridge-Token"] = state.token;
+    }
+    return h;
+  }
+
+  function apiPost(url, payload) {
+    return fetch(url, {
+      method: "POST",
+      headers: buildHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload || {})
+    }).then(function (res) {
+      return res.text().then(function (txt) {
+        var json = {};
+        try { json = txt ? JSON.parse(txt) : {}; } catch (e) { json = { error: txt || ("HTTP " + res.status) }; }
+        return { status: res.status, ok: res.ok, json: json };
+      });
+    });
+  }
+
+  function apiGet(url) {
+    return fetch(url, {
+      method: "GET",
+      headers: buildHeaders(),
+      cache: "no-store"
+    }).then(function (res) {
+      return res.text().then(function (txt) {
+        var json = {};
+        try { json = txt ? JSON.parse(txt) : {}; } catch (e) { json = { error: txt || ("HTTP " + res.status) }; }
+        return { status: res.status, ok: res.ok, json: json };
+      });
+    });
+  }
+
+  function getHubBaseUrl() {
+    var base = (state.lanUrl || (window.location && window.location.origin) || "http://<HUB_LAN_IP>:8766").replace(/\/+$/, "");
+    if (window.location && window.location.origin && /^https?:\/\//.test(window.location.origin) &&
+        !/^(127\.0\.0\.1|localhost)$/i.test(window.location.hostname)) {
+      base = window.location.origin.replace(/\/+$/, "");
+    }
+    return base;
+  }
+
+  function stateBadgeClass(st) {
+    var u = String(st || "").toUpperCase();
+    if (u === "OK") return "badge-ok";
+    if (u === "OFFLINE" || u === "RATE_LIMITED" || u === "AUTH_EXPIRED" || u === "ERROR") return "badge-err";
+    if (u === "NOT_LOGGED_IN" || u === "NOT_INSTALLED") return "badge-warn";
+    return "badge-muted";
+  }
+
+  function pctBarClass(pct) {
+    if (pct >= 95) return "err";
+    if (pct >= 70) return "warn";
+    return "ok";
+  }
+
+  function switchMainTab(tab) {
+    state.activeTab = tab;
+    var map = [
+      { id: "fleet", btn: "navFleet", sec: "tabFleet" },
+      { id: "jobs", btn: "navJobs", sec: "tabJobs" },
+      { id: "settings", btn: "navSettings", sec: "tabSettings" }
+    ];
+    map.forEach(function (item) {
+      var active = item.id === tab;
+      var btn = el(item.btn);
+      var sec = el(item.sec);
+      if (btn) {
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      }
+      if (sec) {
+        sec.classList.toggle("hidden", !active);
+      }
+    });
+  }
+
+  function findCapabilityForHost(hostId) {
+    if (!Array.isArray(state.capabilities)) return null;
+    var target = String(hostId || "").toLowerCase();
+    for (var i = 0; i < state.capabilities.length; i++) {
+      var c = state.capabilities[i];
+      if (c && String(c.host || "").toLowerCase() === target) {
+        return c;
+      }
+    }
+    return null;
+  }
+
+  function buildQuotaBar(label, rawVal) {
+    var item = document.createElement("div");
+    item.className = "qbar-item";
+
+    var lbl = document.createElement("span");
+    lbl.className = "qbar-lbl";
+    lbl.textContent = label;
+
+    var track = document.createElement("div");
+    track.className = "qbar-track";
+
+    var num = (rawVal !== null && rawVal !== undefined && rawVal !== "" && !isNaN(Number(rawVal))) ? Number(rawVal) : null;
+    var fill = document.createElement("div");
+    if (num !== null) {
+      var clamped = Math.max(0, Math.min(100, num));
+      fill.className = "qbar-fill " + pctBarClass(clamped);
+      fill.style.width = clamped.toFixed(0) + "%";
+    } else {
+      fill.className = "qbar-fill";
+      fill.style.width = "0%";
+    }
+    track.appendChild(fill);
+
+    var pctEl = document.createElement("span");
+    pctEl.className = "qbar-pct";
+    pctEl.textContent = num !== null ? num.toFixed(0) + "%" : "-";
+
+    item.appendChild(lbl);
+    item.appendChild(track);
+    item.appendChild(pctEl);
+    return item;
+  }
+
+  function formatProbeSummary(res) {
+    if (!res) return "";
+    var parts = [];
+    var lanReach = (res.lan && typeof res.lan === "object") ? res.lan.reachable : res.lanReachable;
+    var lanMs = (res.lan && typeof res.lan === "object") ? res.lan.ms : res.lanMs;
+    var tsReach = (res.tailscale && typeof res.tailscale === "object") ? res.tailscale.reachable : res.tailscaleReachable;
+    var tsMs = (res.tailscale && typeof res.tailscale === "object") ? res.tailscale.ms : res.tailscaleMs;
+
+    if (lanReach !== undefined && lanReach !== null) {
+      parts.push("LAN: " + (lanReach ? ("OK" + (lanMs !== undefined && lanMs !== null ? " " + lanMs + "ms" : "")) : "NG"));
+    }
+    if (tsReach !== undefined && tsReach !== null) {
+      parts.push("TS: " + (tsReach ? ("OK" + (tsMs !== undefined && tsMs !== null ? " " + tsMs + "ms" : "")) : "NG"));
+    }
+    if (parts.length === 0) {
+      var okAny = !!(res.reachable22 || res.reachable);
+      parts.push(okAny ? "SSH 到達可" : "SSH 到達不可");
+    }
+    return parts.join(" / ");
+  }
+
+  /* Fleet Rendering */
+  function renderFleet() {
+    var grid = el("fleetGrid");
+    clearNode(grid);
+
+    var hosts = Array.isArray(state.hosts) ? state.hosts : [];
+    var onlineCount = 0;
+    hosts.forEach(function (h) {
+      if (h.reachable22 || h.isLocal) onlineCount++;
+    });
+
+    var pill = el("fleetSummaryPill");
+    pill.textContent = "稼働 " + onlineCount + "/" + hosts.length + " 台";
+    pill.className = "badge " + (hosts.length > 0 && onlineCount === hosts.length ? "badge-ok" : (onlineCount > 0 ? "badge-info" : "badge-warn"));
+    el("navFleetCount").textContent = String(hosts.length);
+
+    if (hosts.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "panel empty-state";
+      empty.textContent = "登録されている PC がありません。右上の「+ PC を追加」からセットアップを開始できます。";
+      grid.appendChild(empty);
+      return;
+    }
+
+    hosts.forEach(function (h) {
+      var hostId = h.id || h.name || "unknown";
+      var platform = String(h.platform || "windows").toLowerCase();
+      var isHub = (h.role === "hub") || (hostId === "new-pc");
+      var isOnline = !!(h.reachable22 || h.isLocal);
+      var canRemoteIde = (platform === "linux" || !!h.antigravityRemoteSsh);
+      var hasMac = !!(h.mac && String(h.mac).trim());
+
+      var card = document.createElement("article");
+      card.className = "pc-card" + (isOnline ? "" : " is-offline");
+
+      // Header
+      var head = document.createElement("div");
+      head.className = "pc-card-head";
+
+      var top = document.createElement("div");
+      top.className = "pc-card-top";
+
+      var idWrap = document.createElement("div");
+      idWrap.className = "pc-card-id-wrap";
+
+      var dot = document.createElement("span");
+      dot.className = "status-dot" + (isOnline ? "" : " offline");
+      idWrap.appendChild(dot);
+
+      var idSpan = document.createElement("span");
+      idSpan.className = "pc-card-id";
+      idSpan.textContent = hostId;
+      idWrap.appendChild(idSpan);
+
+      if (isHub) {
+        var hubB = document.createElement("span");
+        hubB.className = "badge badge-info";
+        hubB.textContent = "HUB";
+        idWrap.appendChild(hubB);
+      }
+      if (h.isLocal) {
+        var locB = document.createElement("span");
+        locB.className = "badge badge-ok";
+        locB.textContent = "LOCAL";
+        idWrap.appendChild(locB);
+      }
+      var platB = document.createElement("span");
+      platB.className = platform === "linux" ? "badge badge-linux" : "badge badge-muted";
+      platB.textContent = platform === "linux" ? "Linux" : "Windows";
+      idWrap.appendChild(platB);
+
+      var reachB = document.createElement("span");
+      if (h.reachable22) {
+        reachB.className = "badge badge-ok";
+        reachB.textContent = "SSH 到達可";
+      } else if (h.isLocal) {
+        reachB.className = "badge badge-info";
+        reachB.textContent = "ローカル稼働";
+      } else {
+        reachB.className = "badge badge-err";
+        reachB.textContent = "オフライン";
+      }
+
+      top.appendChild(idWrap);
+      top.appendChild(reachB);
+      head.appendChild(top);
+
+      // Subtitle
+      var sub = document.createElement("div");
+      sub.className = "pc-card-sub";
+      var subMain = document.createElement("span");
+      subMain.textContent = (h.hostname || hostId) + " / " + (h.user || "-") + " @ " + (h.lan || "-");
+      sub.appendChild(subMain);
+
+      if (h.tailscale) {
+        var tsB = document.createElement("span");
+        tsB.className = "badge badge-muted";
+        tsB.textContent = "TS: " + h.tailscale;
+        sub.appendChild(tsB);
+      }
+      head.appendChild(sub);
+
+      if (state.probeResults[hostId]) {
+        var prDiv = document.createElement("div");
+        prDiv.className = "probe-inline";
+        prDiv.textContent = "疎通結果: " + state.probeResults[hostId];
+        head.appendChild(prDiv);
+      }
+
+      card.appendChild(head);
+
+      // Integrated Quota Section
+      var quotaSec = document.createElement("div");
+      quotaSec.className = "pc-quota";
+
+      var qTitle = document.createElement("div");
+      qTitle.className = "pc-quota-title";
+      qTitle.textContent = "クォータ状況";
+      quotaSec.appendChild(qTitle);
+
+      var cap = findCapabilityForHost(hostId);
+      if (cap && cap.engines && Object.keys(cap.engines).length > 0) {
+        var engOrder = ["claude", "agy", "cursor"];
+        var seen = {};
+        var orderedNames = [];
+        engOrder.forEach(function (n) {
+          if (Object.prototype.hasOwnProperty.call(cap.engines, n)) {
+            orderedNames.push(n);
+            seen[n] = true;
+          }
+        });
+        Object.keys(cap.engines).forEach(function (n) {
+          if (!seen[n]) orderedNames.push(n);
+        });
+
+        orderedNames.forEach(function (engName) {
+          var eng = cap.engines[engName] || {};
+          var row = document.createElement("div");
+          row.className = "quota-row";
+
+          var nameEl = document.createElement("span");
+          nameEl.className = "quota-eng";
+          nameEl.textContent = engName;
+
+          var stWrap = document.createElement("span");
+          var stB = document.createElement("span");
+          stB.className = "badge " + stateBadgeClass(eng.state);
+          stB.textContent = eng.state || "UNKNOWN";
+          stWrap.appendChild(stB);
+
+          var barsWrap = document.createElement("div");
+          barsWrap.className = "quota-bars";
+
+          var has5h = eng.fiveHourPct !== null && eng.fiveHourPct !== undefined && eng.fiveHourPct !== "";
+          var hasWk = eng.weekPct !== null && eng.weekPct !== undefined && eng.weekPct !== "";
+          if (has5h || hasWk) {
+            barsWrap.appendChild(buildQuotaBar("5H", eng.fiveHourPct));
+            barsWrap.appendChild(buildQuotaBar("Week", eng.weekPct));
+          } else if (eng.note) {
+            var noteEl = document.createElement("span");
+            noteEl.className = "muted mono";
+            noteEl.style.fontSize = "0.73rem";
+            noteEl.textContent = eng.note;
+            barsWrap.appendChild(noteEl);
+          }
+
+          row.appendChild(nameEl);
+          row.appendChild(stWrap);
+          row.appendChild(barsWrap);
+          quotaSec.appendChild(row);
+        });
+      } else {
+        var qEmpty = document.createElement("div");
+        qEmpty.className = "quota-empty";
+        qEmpty.textContent = "クォータ情報未取得（「クォータ再取得」で更新）";
+        quotaSec.appendChild(qEmpty);
+      }
+      card.appendChild(quotaSec);
+
+      // Direct Action Bar Footer
+      var foot = document.createElement("div");
+      foot.className = "pc-card-foot";
+
+      if (canRemoteIde) {
+        var ideBtn = document.createElement("button");
+        ideBtn.type = "button";
+        ideBtn.className = "btn-xs btn-linux";
+        ideBtn.textContent = "Remote IDE";
+        ideBtn.disabled = !(state.isLocal && state.authorized);
+        if (!state.isLocal) {
+          ideBtn.title = "ハブ PC のローカル接続時のみブラウザから起動できます";
+        } else if (!state.authorized) {
+          ideBtn.title = "認証が必要です";
+        } else {
+          ideBtn.title = "Antigravity Connect over SSH で開く";
+        }
+        ideBtn.addEventListener("click", function () {
+          triggerHostIde(hostId, ideBtn);
+        });
+        foot.appendChild(ideBtn);
+      }
+
+      if (!h.isLocal && !isHub) {
+        var sshBtn = document.createElement("button");
+        sshBtn.type = "button";
+        sshBtn.className = "btn-xs";
+        sshBtn.textContent = "SSH";
+        sshBtn.disabled = !(state.isLocal && state.authorized);
+        if (!state.isLocal) {
+          sshBtn.title = "ハブ PC のローカル接続時のみ SSH ターミナルを起動できます";
+        } else if (!state.authorized) {
+          sshBtn.title = "認証が必要です";
+        } else {
+          sshBtn.title = "SSH ターミナルを開く";
+        }
+        sshBtn.addEventListener("click", function () {
+          triggerHostSsh(hostId, sshBtn);
+        });
+        foot.appendChild(sshBtn);
+
+        var guiBtn = document.createElement("button");
+        guiBtn.type = "button";
+        guiBtn.className = "btn-xs";
+        guiBtn.textContent = "GUI";
+        guiBtn.disabled = !(state.isLocal && state.authorized);
+        if (!state.isLocal) {
+          guiBtn.title = "ハブ PC のローカル接続時のみ GUI を起動できます";
+        } else if (!state.authorized) {
+          guiBtn.title = "認証が必要です";
+        } else {
+          guiBtn.title = "RustDesk / GUI で接続";
+        }
+        guiBtn.addEventListener("click", function () {
+          triggerHostGui(hostId, guiBtn);
+        });
+        foot.appendChild(guiBtn);
+      }
+
+      var probeBtn = document.createElement("button");
+      probeBtn.type = "button";
+      probeBtn.className = "btn-xs";
+      probeBtn.textContent = "疎通確認";
+      probeBtn.disabled = !state.authorized;
+      probeBtn.title = state.authorized ? "LAN / Tailscale の SSH ポート疎通を再確認" : "認証が必要です";
+      probeBtn.addEventListener("click", function () {
+        triggerHostProbe(hostId, probeBtn);
+      });
+      foot.appendChild(probeBtn);
+
+      if (!isHub) {
+        var wakeBtn = document.createElement("button");
+        wakeBtn.type = "button";
+        wakeBtn.className = "btn-xs" + (!isOnline && hasMac ? " btn-warn" : "");
+        wakeBtn.textContent = "Wake";
+        wakeBtn.disabled = !(state.authorized && hasMac);
+        if (!hasMac) {
+          wakeBtn.title = "MAC アドレスが未登録のため Wake-on-LAN は使用できません";
+        } else if (!state.authorized) {
+          wakeBtn.title = "認証が必要です";
+        } else {
+          wakeBtn.title = "Wake-on-LAN パケットを送信 (" + h.mac + ")";
+        }
+        wakeBtn.addEventListener("click", function () {
+          triggerHostWake(hostId, wakeBtn);
+        });
+        foot.appendChild(wakeBtn);
+      }
+
+      var spacer = document.createElement("span");
+      spacer.className = "spacer";
+      foot.appendChild(spacer);
+
+      var detailBtn = document.createElement("button");
+      detailBtn.type = "button";
+      detailBtn.className = "btn-xs btn-ghost";
+      detailBtn.textContent = "詳細 ⋯";
+      detailBtn.addEventListener("click", function () {
+        openDetailDrawer(hostId);
+      });
+      foot.appendChild(detailBtn);
+
+      card.appendChild(foot);
+      grid.appendChild(card);
+    });
+  }
+
+  /* Direct Actions */
+  function triggerHostProbe(hostId, btn) {
+    var orig = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "確認中...";
+    }
+    apiPost("/api/hosts/probe", { id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("疎通確認失敗 (" + hostId + "): " + (r.json.error || ("HTTP " + r.status)), "err");
+          return;
+        }
+        var summary = formatProbeSummary(r.json);
+        state.probeResults[hostId] = summary + " (" + formatTimeShort(new Date().toISOString()) + ")";
+        renderFleet();
+        showToast(hostId + " 疎通確認: " + summary, (r.json.reachable22 || r.json.reachable || (r.json.lan && r.json.lan.reachable) || (r.json.tailscale && r.json.tailscale.reachable)) ? "ok" : "warn");
+      })
+      .catch(function (err) {
+        showToast("疎通確認エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        if (btn) {
+          btn.textContent = orig;
+          btn.disabled = !state.authorized;
+        }
+      });
+  }
+
+  function triggerHostWake(hostId, btn) {
+    var orig = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "送信中...";
+    }
+    apiPost("/api/hosts/wake", { id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("Wake 送信失敗 (" + hostId + "): " + (r.json.error || ("HTTP " + r.status)), "err");
+          return;
+        }
+        showToast(hostId + " へ Wake-on-LAN パケットを送信しました", "ok");
+      })
+      .catch(function (err) {
+        showToast("Wake 送信エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        if (btn) {
+          btn.textContent = orig;
+          btn.disabled = !state.authorized;
+        }
+      });
+  }
+
+  function triggerHostIde(hostId, btn) {
+    var orig = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "起動中...";
+    }
+    apiPost("/api/hosts/ide", { id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("Remote IDE 起動失敗 (" + hostId + "): " + (r.json.error || ("HTTP " + r.status)), "err");
+          return;
+        }
+        showToast(hostId + " の Antigravity Remote SSH を起動しました", "ok");
+      })
+      .catch(function (err) {
+        showToast("Remote IDE 起動エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        if (btn) {
+          btn.textContent = orig;
+          btn.disabled = !(state.isLocal && state.authorized);
+        }
+      });
+  }
+
+  function triggerHostGui(hostId, btn) {
+    var orig = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "起動中...";
+    }
+    apiPost("/api/hosts/gui", { id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("GUI 起動失敗 (" + hostId + "): " + (r.json.error || ("HTTP " + r.status)), "err");
+          return;
+        }
+        showToast(hostId + " の GUI 接続を起動しました", "ok");
+      })
+      .catch(function (err) {
+        showToast("GUI 起動エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        if (btn) {
+          btn.textContent = orig;
+          btn.disabled = !(state.isLocal && state.authorized);
+        }
+      });
+  }
+
+  function triggerHostSsh(hostId, btn) {
+    var orig = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "起動中...";
+    }
+    apiPost("/api/hosts/ssh", { id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("SSH 起動失敗 (" + hostId + "): " + (r.json.error || ("HTTP " + r.status)), "err");
+          return;
+        }
+        showToast(hostId + " の SSH ターミナルを起動しました", "ok");
+      })
+      .catch(function (err) {
+        showToast("SSH 起動エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        if (btn) {
+          btn.textContent = orig;
+          btn.disabled = !(state.isLocal && state.authorized);
+        }
+      });
+  }
+
+  /* Pending Banner */
+  function renderPendingBanner() {
+    var banner = el("pendingBanner");
+    var list = Array.isArray(state.pendingHosts) ? state.pendingHosts : [];
+    if (list.length === 0) {
+      banner.classList.add("hidden");
+      return;
+    }
+    var first = list[0];
+    var hostLabel = first.hostname || first.suggestedId || "unknown";
+    var lanLabel = first.lan || "-";
+    var platLabel = String(first.platform || "linux").toLowerCase() === "linux" ? "Linux" : "Windows";
+    var suffix = list.length > 1 ? (" ほか " + (list.length - 1) + " 台") : "";
+    el("pendingBannerText").textContent = "🆕 登録待ちの PC が " + list.length + " 台あります: " + hostLabel + " (" + lanLabel + " / " + platLabel + ")" + suffix;
+    el("bannerDismissBtn").disabled = !state.authorized;
+    banner.classList.remove("hidden");
+  }
+
+  /* Recent Jobs Strip (Home) & Runs List (Tab 2) */
+  function createRunStatusBadge(exitCode) {
+    var b = document.createElement("span");
+    if (exitCode === null || exitCode === undefined || exitCode === "") {
+      b.className = "badge badge-info";
+      b.textContent = "RUNNING";
+    } else if (Number(exitCode) === 0) {
+      b.className = "badge badge-ok";
+      b.textContent = "0 (OK)";
+    } else {
+      b.className = "badge badge-err";
+      b.textContent = "EXIT " + String(exitCode);
+    }
+    return b;
+  }
+
+  function renderRecentJobsStrip() {
+    var wrap = el("recentJobsStrip");
+    clearNode(wrap);
+    var runs = Array.isArray(state.runs) ? state.runs : [];
+    el("navJobsCount").textContent = String(runs.length);
+
+    if (runs.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "muted";
+      empty.style.fontSize = "0.82rem";
+      empty.textContent = "まだジョブ実行履歴はありません。「ジョブ & ログ」タブから読み取り専用エージェントを実行できます。";
+      wrap.appendChild(empty);
+      return;
+    }
+
+    runs.slice(0, 3).forEach(function (r) {
+      var row = document.createElement("div");
+      row.className = "recent-item";
+      row.addEventListener("click", function () {
+        switchMainTab("jobs");
+        selectRun(r.runId);
+      });
+
+      var left = document.createElement("div");
+      left.className = "recent-item-left";
+
+      left.appendChild(createRunStatusBadge(r.exitCode));
+
+      var idEl = document.createElement("span");
+      idEl.className = "mono";
+      idEl.style.fontWeight = "700";
+      idEl.textContent = r.runId || "-";
+      left.appendChild(idEl);
+
+      var infoEl = document.createElement("span");
+      infoEl.className = "mono muted";
+      infoEl.textContent = (r.targetHost || "-") + " · " + (r.engine || "-");
+      left.appendChild(infoEl);
+
+      var timeEl = document.createElement("span");
+      timeEl.className = "mono muted";
+      timeEl.style.fontSize = "0.76rem";
+      timeEl.textContent = formatTimeShort(r.timestamp);
+
+      row.appendChild(left);
+      row.appendChild(timeEl);
+      wrap.appendChild(row);
+    });
+  }
+
+  function renderRunsList() {
+    var listEl = el("runsList");
+    clearNode(listEl);
+    var runs = Array.isArray(state.runs) ? state.runs : [];
+
+    if (runs.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "実行履歴はまだありません。";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    runs.forEach(function (r) {
+      var row = document.createElement("div");
+      row.className = "run-row" + (state.selectedRunId === r.runId ? " selected" : "");
+      row.addEventListener("click", function () {
+        selectRun(r.runId);
+      });
+
+      var top = document.createElement("div");
+      top.className = "run-row-top";
+
+      var idEl = document.createElement("span");
+      idEl.className = "mono";
+      idEl.style.fontWeight = "700";
+      idEl.textContent = r.runId || "-";
+
+      top.appendChild(idEl);
+      top.appendChild(createRunStatusBadge(r.exitCode));
+
+      var meta = document.createElement("div");
+      meta.className = "run-row-meta";
+      meta.textContent = (r.targetHost || "-") + " / " + (r.engine || "-") + " · " + formatTimeShort(r.timestamp);
+
+      row.appendChild(top);
+      row.appendChild(meta);
+      listEl.appendChild(row);
+    });
+  }
+
+  function selectRun(runId) {
+    if (!runId) return;
+    state.selectedRunId = runId;
+    renderRunsList();
+    fetchRunDetail(runId);
+  }
+
+  function fetchRunDetail(runId) {
+    el("logRunTitle").textContent = runId;
+    el("logRunMeta").textContent = "読み込み中...";
+    el("logSubtabs").classList.remove("hidden");
+    el("reloadLogBtn").classList.remove("hidden");
+    el("copyLogBtn").classList.remove("hidden");
+    el("logEmptyState").classList.add("hidden");
+    el("logContentPre").classList.remove("hidden");
+    el("logContentPre").textContent = "ログを取得しています...";
+    el("logTruncatedAlert").classList.add("hidden");
+
+    apiGet("/api/runs/" + encodeURIComponent(runId))
+      .then(function (r) {
+        if (!r.ok) {
+          state.selectedRunDetail = null;
+          el("logRunMeta").textContent = "取得失敗 (" + r.status + ")";
+          el("logContentPre").textContent = "エラー: " + (r.json.error || ("HTTP " + r.status));
+          return;
+        }
+        state.selectedRunDetail = r.json;
+        renderLogViewer();
+      })
+      .catch(function (err) {
+        state.selectedRunDetail = null;
+        el("logRunMeta").textContent = "通信エラー";
+        el("logContentPre").textContent = "通信エラー: " + err.message;
+      });
+  }
+
+  function getActiveLogText() {
+    var d = state.selectedRunDetail;
+    if (!d) return "";
+    if (state.activeLogTab === "stdout") {
+      return (d.stdout !== undefined && d.stdout !== null) ? String(d.stdout) : "";
+    }
+    if (state.activeLogTab === "stderr") {
+      return (d.stderr !== undefined && d.stderr !== null) ? String(d.stderr) : "";
+    }
+    var req = (d.request !== undefined && d.request !== null) ? d.request : d.requestJson;
+    if (req === undefined || req === null) return "";
+    if (typeof req === "string") return req;
+    try { return JSON.stringify(req, null, 2); } catch (e) { return String(req); }
+  }
+
+  function renderLogViewer() {
+    var d = state.selectedRunDetail;
+    if (!d) return;
+    el("logRunTitle").textContent = d.runId || state.selectedRunId || "ログビューアー";
+    var exitLabel = (d.exitCode === null || d.exitCode === undefined || d.exitCode === "") ? "RUNNING" : ("exit=" + d.exitCode);
+    el("logRunMeta").textContent = exitLabel;
+
+    var isTrunc = false;
+    if (typeof d.truncated === "boolean") {
+      isTrunc = d.truncated;
+    } else if (d.truncated && typeof d.truncated === "object") {
+      isTrunc = !!(d.truncated[state.activeLogTab] || d.truncated.stdout || d.truncated.stderr);
+    }
+    el("logTruncatedAlert").classList.toggle("hidden", !isTrunc);
+
+    ["stdout", "stderr", "request"].forEach(function (k) {
+      var btnId = k === "stdout" ? "logTabStdout" : (k === "stderr" ? "logTabStderr" : "logTabRequest");
+      el(btnId).classList.toggle("active", state.activeLogTab === k);
+    });
+
+    var txt = getActiveLogText();
+    el("logContentPre").textContent = txt.length > 0 ? txt : "(出力なし)";
+  }
+
+  function submitRunStart(ev) {
+    ev.preventDefault();
+    var promptVal = el("runPrompt").value.trim();
+    if (!promptVal) {
+      showToast("プロンプトを入力してください", "warn");
+      el("runPrompt").focus();
+      return;
+    }
+    var payload = {
+      host: el("runTargetHost").value || "auto",
+      engine: el("runEngine").value || "auto",
+      prompt: promptVal
+    };
+    var cwdVal = el("runCwd").value.trim();
+    if (cwdVal) payload.cwd = cwdVal;
+
+    var btn = el("runStartBtn");
+    var orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "起動中...";
+
+    apiPost("/api/runs/start", payload)
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("ジョブ起動失敗 (" + r.status + "): " + (r.json.error || "unknown error"), "err");
+          return;
+        }
+        el("runPrompt").value = "";
+        showToast("読み取り専用ジョブを開始しました" + (r.json.runId ? (" (" + r.json.runId + ")") : ""), "ok");
+        if (r.json.runId) {
+          state.selectedRunId = r.json.runId;
+        }
+        fetchStatus().then(function () {
+          if (r.json.runId) {
+            fetchRunDetail(r.json.runId);
+          }
+        });
+      })
+      .catch(function (err) {
+        showToast("ジョブ起動エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        btn.textContent = orig;
+        btn.disabled = !state.authorized;
+      });
+  }
+
+  /* Dropdowns Sync */
+  function syncHostDropdowns() {
+    var hosts = Array.isArray(state.hosts) ? state.hosts : [];
+
+    // Run target dropdown
+    var runSel = el("runTargetHost");
+    var prevRun = runSel.value || "auto";
+    clearNode(runSel);
+    var autoOpt = document.createElement("option");
+    autoOpt.value = "auto";
+    autoOpt.textContent = "auto（自動選択）";
+    runSel.appendChild(autoOpt);
+    hosts.forEach(function (h) {
+      var id = h.id || h.name;
+      if (!id) return;
+      var opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id + " (" + (h.platform || "windows") + ")";
+      runSel.appendChild(opt);
+    });
+    if (Array.prototype.some.call(runSel.options, function (o) { return o.value === prevRun; })) {
+      runSel.value = prevRun;
+    }
+
+    // Peer key dropdown
+    var peerSel = el("peerHostSelect");
+    var prevPeer = peerSel.value;
+    clearNode(peerSel);
+    if (hosts.length === 0) {
+      var noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "(ホストなし)";
+      peerSel.appendChild(noneOpt);
+      return;
+    }
+    hosts.forEach(function (h) {
+      var id = h.id || h.name;
+      if (!id) return;
+      var opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id + " (" + (h.platform || "windows") + (h.role === "hub" ? " / hub" : "") + ")";
+      peerSel.appendChild(opt);
+    });
+    if (prevPeer && Array.prototype.some.call(peerSel.options, function (o) { return o.value === prevPeer; })) {
+      peerSel.value = prevPeer;
+    } else {
+      var firstPeer = hosts.find(function (h) { return h.role !== "hub" && (h.id || h.name) !== "new-pc"; });
+      if (firstPeer) peerSel.value = firstPeer.id || firstPeer.name;
+    }
+  }
+
+  /* Add PC 3-Step Modal */
+  function openAddModal(focusStep2) {
+    el("addPcBackdrop").classList.remove("hidden");
+    renderWizardStep1();
+    renderWizardPending(true);
+    renderWizardStep3();
+    if (focusStep2) {
+      var s2 = el("wizardStep2");
+      if (s2 && s2.scrollIntoView) {
+        setTimeout(function () { s2.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, 60);
+      }
+    }
+  }
+
+  function closeAddModal() {
+    el("addPcBackdrop").classList.add("hidden");
+  }
+
+  function setWizardOs(osName) {
+    state.wizardOs = osName === "windows" ? "windows" : "linux";
+    renderWizardStep1();
+  }
+
+  function renderWizardStep1() {
+    var isLin = state.wizardOs === "linux";
+    el("wizardOsLinux").className = "os-btn" + (isLin ? " active-linux" : "");
+    el("wizardOsWindows").className = "os-btn" + (!isLin ? " active-win" : "");
+
+    var base = getHubBaseUrl();
+    var tsClean = (state.tailscaleUrl || "http://<TAILSCALE_HOST>:8766").replace(/\/+$/, "");
+    el("wizardTsHintUrl").textContent = tsClean;
+
+    if (isLin) {
+      el("wizardStep1Desc").textContent = "追加したい Linux PC のターミナルで以下の 1 行を実行してください。導入からこのハブへの登録通知まで 1 回で完結します。";
+      el("wizardOneLiner").textContent = "curl -fsSL " + base + "/download/setup-linux.sh | bash";
+      el("wizardLinuxFallback").classList.remove("hidden");
+      el("wizardLinuxReportCmd").textContent = "~/PCsetup/bridge/setup/install-bridge.sh --report-only --hub-url " + base;
+    } else {
+      el("wizardStep1Desc").textContent = "追加したい Windows PC の管理者 PowerShell で以下の 1 行を実行してください。導入からこのハブへの登録通知まで 1 回で完結します。";
+      el("wizardOneLiner").textContent = "irm " + base + "/download/setup-windows.ps1 | iex";
+      el("wizardLinuxFallback").classList.add("hidden");
+    }
+  }
+
+  function buildPendingSig(list, auth) {
+    var parts = [auth ? "1" : "0"];
+    list.forEach(function (p) {
+      parts.push([p.pendingId || "", p.suggestedId || "", p.platform || "", p.hostname || "", p.user || "", p.lan || "", p.tailscale || "", p.hasPubKey ? "1" : "0", p.receivedAt || ""].join("|"));
+    });
+    return parts.join(";;");
+  }
+
+  function renderWizardPending(force) {
+    var list = Array.isArray(state.pendingHosts) ? state.pendingHosts : [];
+    var wrap = el("wizardPendingContainer");
+    var badge = el("wizardPendingBadge");
+    var step2 = el("wizardStep2");
+
+    if (list.length > 0) {
+      badge.className = "badge badge-warn";
+      badge.textContent = list.length + " 件の登録待ち";
+      step2.classList.add("highlight");
+    } else {
+      badge.className = "badge badge-muted";
+      badge.textContent = "待機中";
+      step2.classList.remove("highlight");
+    }
+
+    var activeIds = {};
+    list.forEach(function (p) { if (p && p.pendingId) activeIds[p.pendingId] = true; });
+    Object.keys(state.pendingDraftIds).forEach(function (k) {
+      if (!activeIds[k]) delete state.pendingDraftIds[k];
+    });
+
+    var sig = buildPendingSig(list, state.authorized);
+    if (!force && sig === state.lastPendingSig) return;
+    state.lastPendingSig = sig;
+
+    // Preserve active input focus
+    var focusedPid = null;
+    var selStart = null;
+    var selEnd = null;
+    var active = document.activeElement;
+    if (active && wrap.contains(active) && active.getAttribute("data-pending-id")) {
+      focusedPid = active.getAttribute("data-pending-id");
+      try { selStart = active.selectionStart; selEnd = active.selectionEnd; } catch (e) {}
+    }
+
+    clearNode(wrap);
+
+    if (list.length === 0) {
+      var wait = document.createElement("div");
+      wait.className = "pending-waiting";
+
+      var msg = document.createElement("span");
+      msg.textContent = "待機中… Step 1 のコマンドを実行すると自動的に検出されます（15 秒ごと自動更新）。";
+
+      var checkBtn = document.createElement("button");
+      checkBtn.type = "button";
+      checkBtn.className = "btn-xs";
+      checkBtn.textContent = "今すぐ確認";
+      checkBtn.addEventListener("click", function () { fetchStatus(); });
+
+      wait.appendChild(msg);
+      wait.appendChild(checkBtn);
+      wrap.appendChild(wait);
+      return;
+    }
+
+    list.forEach(function (p) {
+      var pid = p.pendingId || "";
+      var plat = String(p.platform || "linux").toLowerCase();
+
+      var card = document.createElement("div");
+      card.className = "pending-card";
+
+      var top = document.createElement("div");
+      top.style.display = "flex";
+      top.style.flexWrap = "wrap";
+      top.style.alignItems = "center";
+      top.style.justifyContent = "space-between";
+      top.style.gap = "8px";
+
+      var left = document.createElement("div");
+      left.style.display = "flex";
+      left.style.alignItems = "center";
+      left.style.gap = "7px";
+
+      var platB = document.createElement("span");
+      platB.className = plat === "linux" ? "badge badge-linux" : "badge badge-info";
+      platB.textContent = plat === "linux" ? "Linux" : "Windows";
+      left.appendChild(platB);
+
+      var hostEl = document.createElement("span");
+      hostEl.className = "mono";
+      hostEl.style.fontWeight = "700";
+      hostEl.textContent = p.hostname || p.suggestedId || "(unknown)";
+      left.appendChild(hostEl);
+
+      var keyB = document.createElement("span");
+      keyB.className = p.hasPubKey ? "badge badge-ok" : "badge badge-warn";
+      keyB.textContent = p.hasPubKey ? "公開鍵あり" : "公開鍵なし";
+      left.appendChild(keyB);
+
+      var timeEl = document.createElement("span");
+      timeEl.className = "mono muted";
+      timeEl.style.fontSize = "0.75rem";
+      timeEl.textContent = formatTimeShort(p.receivedAt);
+
+      top.appendChild(left);
+      top.appendChild(timeEl);
+      card.appendChild(top);
+
+      var meta = document.createElement("div");
+      meta.className = "pending-meta";
+      var pairs = [["User", p.user || "-"], ["LAN", p.lan || "-"]];
+      if (p.tailscale) pairs.push(["TS", p.tailscale]);
+      if (p.os) pairs.push(["OS", p.os]);
+      if (p.mac) pairs.push(["MAC", p.mac]);
+      pairs.forEach(function (pair) {
+        var sp = document.createElement("span");
+        sp.textContent = pair[0] + ":";
+        var st = document.createElement("strong");
+        st.textContent = pair[1];
+        sp.appendChild(st);
+        meta.appendChild(sp);
+      });
+      card.appendChild(meta);
+
+      var acts = document.createElement("div");
+      acts.className = "pending-actions";
+
+      var lbl = document.createElement("label");
+      lbl.style.fontSize = "0.78rem";
+      lbl.style.color = "var(--muted)";
+      lbl.textContent = "Host ID:";
+
+      var idInput = document.createElement("input");
+      idInput.type = "text";
+      idInput.setAttribute("data-pending-id", pid);
+      idInput.style.width = "185px";
+      idInput.style.padding = "5px 9px";
+      idInput.autocomplete = "off";
+      idInput.placeholder = "例: mint-note";
+      idInput.value = Object.prototype.hasOwnProperty.call(state.pendingDraftIds, pid)
+        ? state.pendingDraftIds[pid]
+        : (p.suggestedId || "");
+      idInput.addEventListener("input", function () {
+        state.pendingDraftIds[pid] = idInput.value;
+      });
+
+      var approveBtn = document.createElement("button");
+      approveBtn.type = "button";
+      approveBtn.className = "btn-xs btn-primary";
+      approveBtn.textContent = "承認して登録";
+      approveBtn.disabled = !state.authorized;
+
+      var dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn-xs btn-danger";
+      dismissBtn.textContent = "却下";
+      dismissBtn.disabled = !state.authorized;
+
+      approveBtn.addEventListener("click", function () {
+        approvePendingHost(pid, idInput, approveBtn, dismissBtn);
+      });
+      dismissBtn.addEventListener("click", function () {
+        dismissPendingHost(pid, approveBtn, dismissBtn);
+      });
+
+      acts.appendChild(lbl);
+      acts.appendChild(idInput);
+      acts.appendChild(approveBtn);
+      acts.appendChild(dismissBtn);
+      card.appendChild(acts);
+      wrap.appendChild(card);
+    });
+
+    if (focusedPid) {
+      var inputs = wrap.querySelectorAll("input[data-pending-id]");
+      for (var i = 0; i < inputs.length; i++) {
+        if (inputs[i].getAttribute("data-pending-id") === focusedPid) {
+          inputs[i].focus();
+          try { if (selStart !== null && selEnd !== null) inputs[i].setSelectionRange(selStart, selEnd); } catch (e) {}
+          break;
+        }
+      }
+    }
+  }
+
+  function approvePendingHost(pendingId, idInput, approveBtn, dismissBtn) {
+    var alertEl = el("wizardPendingAlert");
+    hideAlert(alertEl);
+    var hostId = idInput.value.trim().toLowerCase();
+    if (!hostId) {
+      showAlert(alertEl, "warn", "Host ID を入力してください。");
+      idInput.focus();
+      return;
+    }
+
+    approveBtn.disabled = true;
+    dismissBtn.disabled = true;
+    var orig = approveBtn.textContent;
+    approveBtn.textContent = "登録中...";
+
+    apiPost("/api/pending/approve", { pendingId: pendingId, id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showAlert(alertEl, "err", "承認失敗 (" + r.status + "): " + (r.json.error || "unknown error"));
+          approveBtn.textContent = orig;
+          approveBtn.disabled = !state.authorized;
+          dismissBtn.disabled = !state.authorized;
+          return;
+        }
+        delete state.pendingDraftIds[pendingId];
+        var j = r.json;
+        state.lastApproved = {
+          id: j.id || hostId,
+          platform: String(j.platform || "linux").toLowerCase(),
+          registerCommand: j.registerCommand || "",
+          sshConfigSynced: !!j.sshConfigSynced
+        };
+        if (Array.isArray(j.hosts)) state.hosts = j.hosts;
+        if (Array.isArray(j.pendingHosts)) state.pendingHosts = j.pendingHosts;
+        renderFleet();
+        syncHostDropdowns();
+        renderPendingBanner();
+        renderWizardPending(true);
+        renderWizardStep3();
+        showToast("ホスト '" + state.lastApproved.id + "' を承認して登録しました", "ok");
+        fetchStatus();
+      })
+      .catch(function (err) {
+        showAlert(alertEl, "err", "通信エラー: " + err.message);
+        approveBtn.textContent = orig;
+        approveBtn.disabled = !state.authorized;
+        dismissBtn.disabled = !state.authorized;
+      });
+  }
+
+  function dismissPendingHost(pendingId, approveBtn, dismissBtn) {
+    var alertEl = el("wizardPendingAlert");
+    hideAlert(alertEl);
+    if (approveBtn) approveBtn.disabled = true;
+    if (dismissBtn) dismissBtn.disabled = true;
+
+    apiPost("/api/pending/dismiss", { pendingId: pendingId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("却下失敗: " + (r.json.error || ("HTTP " + r.status)), "err");
+          if (approveBtn) approveBtn.disabled = !state.authorized;
+          if (dismissBtn) dismissBtn.disabled = !state.authorized;
+          return;
+        }
+        delete state.pendingDraftIds[pendingId];
+        if (Array.isArray(r.json.pendingHosts)) {
+          state.pendingHosts = r.json.pendingHosts;
+        }
+        renderPendingBanner();
+        renderWizardPending(true);
+        showToast("登録待ちエントリを却下しました", "info");
+      })
+      .catch(function (err) {
+        showToast("却下エラー: " + err.message, "err");
+        if (approveBtn) approveBtn.disabled = !state.authorized;
+        if (dismissBtn) dismissBtn.disabled = !state.authorized;
+      });
+  }
+
+  function renderWizardStep3() {
+    var body = el("wizardStep3Body");
+    var step3 = el("wizardStep3");
+    var badge = el("wizardStep3Badge");
+    clearNode(body);
+
+    var info = state.lastApproved;
+    if (!info) {
+      step3.classList.remove("done");
+      badge.className = "badge badge-muted";
+      badge.textContent = "承認後に有効化";
+      var hint = document.createElement("div");
+      hint.className = "muted";
+      hint.style.fontSize = "0.82rem";
+      hint.textContent = "Step 2 で承認すると、その場で疎通確認・Remote IDE 起動・SSH コマンドのコピーができます。";
+      body.appendChild(hint);
+      return;
+    }
+
+    step3.classList.add("done");
+    badge.className = "badge badge-ok";
+    badge.textContent = "登録完了: " + info.id;
+
+    var lead = document.createElement("div");
+    lead.style.fontSize = "0.84rem";
+    lead.style.fontWeight = "700";
+    lead.style.color = "var(--ok)";
+    lead.style.marginBottom = "10px";
+    lead.textContent = "ハブ PC → " + info.id + " への SSH 接続準備が完了しました（" + (info.sshConfigSynced ? "SSH config 同期済み" : "hosts.json 登録済み") + "）。";
+    body.appendChild(lead);
+
+    // Direct action buttons
+    var btnRow = document.createElement("div");
+    btnRow.style.display = "flex";
+    btnRow.style.flexWrap = "wrap";
+    btnRow.style.gap = "8px";
+    btnRow.style.marginBottom = "12px";
+
+    var probeBtn = document.createElement("button");
+    probeBtn.type = "button";
+    probeBtn.className = "btn-sm btn-primary";
+    probeBtn.textContent = "疎通確認を実行";
+    probeBtn.disabled = !state.authorized;
+    probeBtn.addEventListener("click", function () {
+      triggerHostProbe(info.id, probeBtn);
+    });
+    btnRow.appendChild(probeBtn);
+
+    if (info.platform === "linux") {
+      var ideBtn = document.createElement("button");
+      ideBtn.type = "button";
+      ideBtn.className = "btn-sm btn-linux";
+      ideBtn.textContent = "Remote IDE を開く";
+      ideBtn.disabled = !(state.isLocal && state.authorized);
+      if (!state.isLocal) ideBtn.title = "ローカル接続時のみ実行可";
+      ideBtn.addEventListener("click", function () {
+        triggerHostIde(info.id, ideBtn);
+      });
+      btnRow.appendChild(ideBtn);
+    }
+
+    var shCopyBtn = document.createElement("button");
+    shCopyBtn.type = "button";
+    shCopyBtn.className = "btn-sm";
+    shCopyBtn.textContent = "pc sh " + info.id + " をコピー";
+    shCopyBtn.addEventListener("click", function () {
+      copyText("pc sh " + info.id, shCopyBtn);
+    });
+    btnRow.appendChild(shCopyBtn);
+
+    body.appendChild(btnRow);
+
+    if (info.registerCommand) {
+      var revWrap = document.createElement("div");
+      revWrap.style.padding = "10px 12px";
+      revWrap.style.borderRadius = "8px";
+      revWrap.style.background = "var(--card-alt)";
+      revWrap.style.border = "1px solid var(--border)";
+
+      var revTitle = document.createElement("div");
+      revTitle.style.fontSize = "0.79rem";
+      revTitle.style.fontWeight = "700";
+      revTitle.style.marginBottom = "4px";
+      revTitle.textContent = "任意：逆方向（" + info.id + " → ハブ PC）の SSH も許可する場合";
+      revWrap.appendChild(revTitle);
+
+      var revDesc = document.createElement("div");
+      revDesc.className = "muted";
+      revDesc.style.fontSize = "0.76rem";
+      revDesc.style.marginBottom = "7px";
+      revDesc.textContent = "ハブ PC の管理者 PowerShell で以下を実行してください（ハブ → " + info.id + " のみなら不要です）。";
+      revWrap.appendChild(revDesc);
+
+      var row = document.createElement("div");
+      row.className = "code-row";
+      var pre = document.createElement("pre");
+      pre.className = "code-box";
+      pre.textContent = info.registerCommand;
+      var cpBtn = document.createElement("button");
+      cpBtn.type = "button";
+      cpBtn.className = "btn-xs";
+      cpBtn.textContent = "コピー";
+      cpBtn.addEventListener("click", function () { copyText(info.registerCommand, cpBtn); });
+      row.appendChild(pre);
+      row.appendChild(cpBtn);
+      revWrap.appendChild(row);
+      body.appendChild(revWrap);
+    }
+  }
+
+  /* Slide-Over PC Detail Drawer */
+  function openDetailDrawer(hostId) {
+    state.drawerHostId = hostId;
+    renderDetailDrawer();
+    el("detailDrawerBackdrop").classList.remove("hidden");
+  }
+
+  function closeDetailDrawer() {
+    state.drawerHostId = null;
+    el("detailDrawerBackdrop").classList.add("hidden");
+  }
+
+  function renderDetailDrawer() {
+    if (!state.drawerHostId) return;
+    var h = (state.hosts || []).find(function (item) {
+      return (item.id || item.name) === state.drawerHostId;
+    });
+    if (!h) {
+      closeDetailDrawer();
+      return;
+    }
+
+    var hostId = h.id || h.name;
+    var platform = String(h.platform || "windows").toLowerCase();
+    var isHub = (h.role === "hub") || (hostId === "new-pc");
+    var isOnline = !!(h.reachable22 || h.isLocal);
+
+    el("drawerHostTitle").textContent = hostId;
+    el("drawerStatusDot").className = "status-dot" + (isOnline ? "" : " offline");
+
+    var body = el("drawerBody");
+    clearNode(body);
+
+    // Key-Value specs
+    var kv = document.createElement("div");
+    kv.className = "kv-list";
+    var rows = [
+      ["Host ID", hostId],
+      ["Hostname", h.hostname || "-"],
+      ["Platform / OS", (platform === "linux" ? "Linux" : "Windows") + (h.os ? " (" + h.os + ")" : "")],
+      ["Role", isHub ? "hub (保護対象)" : (h.role || "peer")],
+      ["SSH User", h.user || "-"],
+      ["LAN IP", h.lan || "-"],
+      ["Tailscale", h.tailscale || "-"],
+      ["MAC (WoL)", h.mac || "未登録"],
+      ["SSH 公開鍵", h.pubKeyUploaded ? "登録済" : "未登録"]
+    ];
+    rows.forEach(function (pair) {
+      var k = document.createElement("div");
+      k.className = "kv-k";
+      k.textContent = pair[0];
+      var v = document.createElement("div");
+      v.className = "kv-v";
+      v.textContent = pair[1];
+      kv.appendChild(k);
+      kv.appendChild(v);
+    });
+    body.appendChild(kv);
+
+    // Quick actions in drawer for remote hosts
+    if (!h.isLocal && !isHub) {
+      var actWrap = document.createElement("div");
+      var actTitle = document.createElement("div");
+      actTitle.className = "drawer-section-title";
+      actTitle.textContent = "クイック接続";
+      actWrap.appendChild(actTitle);
+
+      var actRow = document.createElement("div");
+      actRow.style.display = "flex";
+      actRow.style.flexWrap = "wrap";
+      actRow.style.gap = "8px";
+
+      var drawerSshBtn = document.createElement("button");
+      drawerSshBtn.type = "button";
+      drawerSshBtn.className = "btn-sm btn-primary";
+      drawerSshBtn.textContent = "SSH";
+      drawerSshBtn.disabled = !(state.isLocal && state.authorized);
+      if (!state.isLocal) {
+        drawerSshBtn.title = "ハブ PC のローカル接続時のみ SSH ターミナルを起動できます";
+      } else if (!state.authorized) {
+        drawerSshBtn.title = "認証が必要です";
+      } else {
+        drawerSshBtn.title = "SSH ターミナルを開く";
+      }
+      drawerSshBtn.addEventListener("click", function () {
+        triggerHostSsh(hostId, drawerSshBtn);
+      });
+      actRow.appendChild(drawerSshBtn);
+
+      var drawerGuiBtn = document.createElement("button");
+      drawerGuiBtn.type = "button";
+      drawerGuiBtn.className = "btn-sm";
+      drawerGuiBtn.textContent = "GUI";
+      drawerGuiBtn.disabled = !(state.isLocal && state.authorized);
+      if (!state.isLocal) {
+        drawerGuiBtn.title = "ハブ PC のローカル接続時のみ GUI を起動できます";
+      } else if (!state.authorized) {
+        drawerGuiBtn.title = "認証が必要です";
+      } else {
+        drawerGuiBtn.title = "RustDesk / GUI で接続";
+      }
+      drawerGuiBtn.addEventListener("click", function () {
+        triggerHostGui(hostId, drawerGuiBtn);
+      });
+      actRow.appendChild(drawerGuiBtn);
+
+      actWrap.appendChild(actRow);
+      body.appendChild(actWrap);
+    }
+
+    // Quick CLI copy
+    var cliWrap = document.createElement("div");
+    var cliTitle = document.createElement("div");
+    cliTitle.className = "drawer-section-title";
+    cliTitle.textContent = "CLI コマンド";
+    cliWrap.appendChild(cliTitle);
+
+    var cmds = ["pc sh " + hostId];
+    if (platform === "linux" || h.antigravityRemoteSsh) {
+      cmds.push("pc ide " + hostId);
+    }
+    cmds.forEach(function (c) {
+      var row = document.createElement("div");
+      row.className = "code-row";
+      row.style.marginBottom = "8px";
+      var pre = document.createElement("pre");
+      pre.className = "code-box";
+      pre.textContent = c;
+      var cp = document.createElement("button");
+      cp.type = "button";
+      cp.className = "btn-xs";
+      cp.textContent = "コピー";
+      cp.addEventListener("click", function () { copyText(c, cp); });
+      row.appendChild(pre);
+      row.appendChild(cp);
+      cliWrap.appendChild(row);
+    });
+    body.appendChild(cliWrap);
+
+    // Reverse SSH command if present
+    if (h.registerCommand) {
+      var revWrap = document.createElement("div");
+      var revTitle = document.createElement("div");
+      revTitle.className = "drawer-section-title";
+      revTitle.textContent = "逆方向 SSH 公開鍵登録コマンド（任意）";
+      revWrap.appendChild(revTitle);
+
+      var row = document.createElement("div");
+      row.className = "code-row";
+      var pre = document.createElement("pre");
+      pre.className = "code-box";
+      pre.textContent = h.registerCommand;
+      var cp = document.createElement("button");
+      cp.type = "button";
+      cp.className = "btn-xs";
+      cp.textContent = "コピー";
+      cp.addEventListener("click", function () { copyText(h.registerCommand, cp); });
+      row.appendChild(pre);
+      row.appendChild(cp);
+      revWrap.appendChild(row);
+      body.appendChild(revWrap);
+    }
+
+    // Remove button for non-hub hosts
+    if (!isHub) {
+      var dangerWrap = document.createElement("div");
+      dangerWrap.style.marginTop = "auto";
+      dangerWrap.style.paddingTop = "14px";
+      dangerWrap.style.borderTop = "1px solid var(--border)";
+
+      var delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-danger btn-sm";
+      delBtn.style.width = "100%";
+      delBtn.textContent = "この PC を削除";
+      delBtn.disabled = !state.authorized;
+      delBtn.addEventListener("click", function () {
+        removeHost(hostId, delBtn);
+      });
+      dangerWrap.appendChild(delBtn);
+      body.appendChild(dangerWrap);
+    }
+  }
+
+  function removeHost(hostId, btn) {
+    if (!window.confirm("ホスト '" + hostId + "' を hosts.json から削除しますか？")) return;
+    if (btn) btn.disabled = true;
+    apiPost("/api/hosts/remove", { id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("削除失敗: " + (r.json.error || ("HTTP " + r.status)), "err");
+          if (btn) btn.disabled = !state.authorized;
+          return;
+        }
+        closeDetailDrawer();
+        showToast("ホスト '" + (r.json.removed || hostId) + "' を削除しました", "ok");
+        fetchStatus();
+      })
+      .catch(function (err) {
+        showToast("削除エラー: " + err.message, "err");
+        if (btn) btn.disabled = !state.authorized;
+      });
+  }
+
+  /* Settings Forms */
+  function renderQuickCommands() {
+    var grid = el("cmdGrid");
+    clearNode(grid);
+    QUICK_COMMANDS.forEach(function (item) {
+      var card = document.createElement("div");
+      card.className = "cmd-card";
+
+      var desc = document.createElement("div");
+      desc.className = "cmd-desc";
+      desc.textContent = item.desc;
+
+      var row = document.createElement("div");
+      row.className = "code-row";
+
+      var pre = document.createElement("pre");
+      pre.className = "code-box";
+      pre.textContent = item.cmd;
+
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-xs";
+      btn.textContent = "コピー";
+      btn.addEventListener("click", function () { copyText(item.cmd, btn); });
+
+      row.appendChild(pre);
+      row.appendChild(btn);
+      card.appendChild(desc);
+      card.appendChild(row);
+      grid.appendChild(card);
+    });
+  }
+
+  function submitManualAdd(ev) {
+    ev.preventDefault();
+    var alertEl = el("manualAddAlert");
+    hideAlert(alertEl);
+
+    var id = el("fHostId").value.trim().toLowerCase();
+    var platform = el("fPlatform").value;
+    var user = el("fUser").value.trim();
+    var lan = el("fLan").value.trim();
+    var tailscale = el("fTailscale").value.trim();
+    var hostname = el("fHostname").value.trim();
+    var mac = el("fMac").value.trim();
+    var osLabel = el("fOs").value.trim();
+    var pubKey = el("fPubKey").value.trim();
+
+    if (!id || !user || (!lan && !tailscale)) {
+      showAlert(alertEl, "warn", "Host ID・SSH ユーザー名、および LAN IP または Tailscale 名が必須です。");
+      return;
+    }
+
+    var payload = {
+      id: id,
+      platform: platform,
+      hostname: hostname,
+      user: user,
+      lan: lan,
+      tailscale: tailscale,
+      mac: mac,
+      os: osLabel,
+      antigravityRemoteSsh: platform === "linux"
+    };
+    if (pubKey) payload.publicKey = pubKey;
+
+    var btn = el("manualAddBtn");
+    btn.disabled = true;
+    apiPost("/api/hosts/add", payload)
+      .then(function (r) {
+        if (!r.ok) {
+          showAlert(alertEl, "err", "保存失敗 (" + r.status + "): " + (r.json.error || "unknown error"));
+          return;
+        }
+        showAlert(alertEl, "ok", "ホスト '" + r.json.id + "' を保存しました。");
+        showToast("ホスト '" + r.json.id + "' を保存しました", "ok");
+        el("fPubKey").value = "";
+        fetchStatus();
+      })
+      .catch(function (err) {
+        showAlert(alertEl, "err", "通信エラー: " + err.message);
+      })
+      .finally(function () {
+        btn.disabled = !state.authorized;
+      });
+  }
+
+  function submitPeerKey() {
+    var alertEl = el("peerKeyAlert");
+    var regWrap = el("peerKeyRegWrap");
+    hideAlert(alertEl);
+    regWrap.classList.add("hidden");
+
+    var hostId = el("peerHostSelect").value.trim();
+    var pubKey = el("peerPubInput").value.trim();
+    if (!hostId || !pubKey) {
+      showAlert(alertEl, "warn", "対象ホストと SSH 公開鍵を入力してください。");
+      return;
+    }
+
+    var btn = el("submitPeerKeyBtn");
+    btn.disabled = true;
+    apiPost("/api/peer-key", { hostId: hostId, publicKey: pubKey })
+      .then(function (r) {
+        if (!r.ok) {
+          showAlert(alertEl, "err", "保存失敗 (" + r.status + "): " + (r.json.error || "unknown error"));
+          return;
+        }
+        showAlert(alertEl, "ok", "ホスト '" + r.json.hostId + "' の公開鍵を保存しました。");
+        if (r.json.registerCommand) {
+          el("peerKeyRegCmd").textContent = r.json.registerCommand;
+          regWrap.classList.remove("hidden");
+        }
+        el("peerPubInput").value = "";
+        fetchStatus();
+      })
+      .catch(function (err) {
+        showAlert(alertEl, "err", "通信エラー: " + err.message);
+      })
+      .finally(function () {
+        btn.disabled = !state.authorized;
+      });
+  }
+
+  function refreshQuota() {
+    var btn = el("refreshQuotaBtn");
+    var orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "取得中...";
+    apiPost("/api/refresh-quota", {})
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("クォータ再取得失敗: " + (r.json.error || ("HTTP " + r.status)), "err");
+          return;
+        }
+        state.capabilities = Array.isArray(r.json.capabilities) ? r.json.capabilities : [];
+        renderFleet();
+        showToast("クォータ情報を更新しました", "ok");
+      })
+      .catch(function (err) {
+        showToast("クォータ再取得エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        btn.textContent = orig;
+        btn.disabled = !state.authorized;
+      });
+  }
+
+  /* Status Sync */
+  function applyStatus(data) {
+    state.isLocal = !!data.isLocal;
+    state.authorized = !!data.authorized;
+    if (data.lanUrl) state.lanUrl = data.lanUrl;
+    if (data.tailscaleUrl) state.tailscaleUrl = data.tailscaleUrl;
+    if (data.isLocal && data.token) state.token = data.token;
+    state.hosts = Array.isArray(data.hosts) ? data.hosts : [];
+    state.pendingHosts = Array.isArray(data.pendingHosts) ? data.pendingHosts : [];
+    state.capabilities = Array.isArray(data.capabilities) ? data.capabilities : (data.capabilities ? [data.capabilities] : []);
+    state.runs = Array.isArray(data.runs) ? data.runs : [];
+
+    el("connDot").className = "status-dot";
+    el("lastUpdatedText").textContent = formatTimeShort(data.generatedAt);
+
+    // Auth badge & settings
+    var authBadge = el("authStatusBadge");
+    if (state.isLocal) {
+      authBadge.className = "badge badge-ok";
+      authBadge.textContent = "ローカル認証";
+      el("settingsAuthNote").textContent = "ローカル接続のため自動認証済み";
+      el("remoteTokenSection").classList.add("hidden");
+      if (state.token) {
+        el("localTokenDetails").classList.remove("hidden");
+        el("localTokenPre").textContent = state.token;
+      }
+    } else if (state.authorized) {
+      authBadge.className = "badge badge-ok";
+      authBadge.textContent = "トークン認証";
+      el("settingsAuthNote").textContent = "リモートトークン認証済み";
+      el("remoteTokenSection").classList.remove("hidden");
+      el("localTokenDetails").classList.add("hidden");
+    } else {
+      authBadge.className = "badge badge-warn";
+      authBadge.textContent = "閲覧のみ";
+      el("settingsAuthNote").textContent = "操作するには「コマンド & 設定」でトークンを入力してください";
+      el("remoteTokenSection").classList.remove("hidden");
+      el("localTokenDetails").classList.add("hidden");
+    }
+
+    el("lanUrlVal").textContent = state.lanUrl;
+    el("tsUrlVal").textContent = state.tailscaleUrl;
+    el("hubPubKeyPre").textContent = data.newPcPubKey || "(new-pc の公開鍵が見つかりません)";
+
+    var zipText = data.setupZipExists
+      ? ("zip: " + formatBytes(data.setupZipSize))
+      : "zip: ダウンロード時に自動生成";
+    el("wizardZipMeta").textContent = zipText;
+
+    // Enable/disable buttons based on auth
+    el("refreshQuotaBtn").disabled = !state.authorized;
+    el("runStartBtn").disabled = !state.authorized;
+    el("manualAddBtn").disabled = !state.authorized;
+    el("submitPeerKeyBtn").disabled = !state.authorized;
+    el("launcherAuthHint").textContent = state.authorized ? "" : "※実行には認証が必要です";
+    el("manualAddHint").textContent = state.authorized ? "" : "※保存には認証が必要です";
+    el("peerKeyHint").textContent = state.authorized ? "" : "※保存には認証が必要です";
+
+    renderPendingBanner();
+    renderFleet();
+    renderRecentJobsStrip();
+    renderRunsList();
+    syncHostDropdowns();
+    renderWizardStep1();
+    renderWizardPending(false);
+    renderWizardStep3();
+    if (state.drawerHostId) renderDetailDrawer();
+  }
+
+  function fetchStatus() {
+    var btn = el("refreshBtn");
+    btn.disabled = true;
+    return apiGet("/api/status")
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        applyStatus(r.json);
+      })
+      .catch(function (err) {
+        el("connDot").className = "status-dot offline";
+        el("lastUpdatedText").textContent = "切断: " + err.message;
+      })
+      .finally(function () {
+        btn.disabled = false;
+      });
+  }
+
+  /* Event Bindings */
+  function bindEvents() {
+    el("refreshBtn").addEventListener("click", function () { fetchStatus(); });
+    el("refreshQuotaBtn").addEventListener("click", refreshQuota);
+    el("openAddModalBtn").addEventListener("click", function () { openAddModal(false); });
+    el("closeAddModalBtn").addEventListener("click", closeAddModal);
+    el("addPcBackdrop").addEventListener("click", function (ev) {
+      if (ev.target === el("addPcBackdrop")) closeAddModal();
+    });
+
+    el("closeDrawerBtn").addEventListener("click", closeDetailDrawer);
+    el("detailDrawerBackdrop").addEventListener("click", function (ev) {
+      if (ev.target === el("detailDrawerBackdrop")) closeDetailDrawer();
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        if (!el("detailDrawerBackdrop").classList.contains("hidden")) closeDetailDrawer();
+        if (!el("addPcBackdrop").classList.contains("hidden")) closeAddModal();
+      }
+    });
+
+    // Pending Banner
+    el("bannerApproveBtn").addEventListener("click", function () { openAddModal(true); });
+    el("bannerDismissBtn").addEventListener("click", function () {
+      var list = Array.isArray(state.pendingHosts) ? state.pendingHosts : [];
+      if (list.length === 1) {
+        dismissPendingHost(list[0].pendingId);
+      } else if (list.length > 1) {
+        openAddModal(true);
+      }
+    });
+
+    // Main Tabs
+    el("navFleet").addEventListener("click", function () { switchMainTab("fleet"); });
+    el("navJobs").addEventListener("click", function () { switchMainTab("jobs"); });
+    el("navSettings").addEventListener("click", function () { switchMainTab("settings"); });
+    el("viewAllJobsBtn").addEventListener("click", function () { switchMainTab("jobs"); });
+
+    // Jobs & Logs
+    el("runStartForm").addEventListener("submit", submitRunStart);
+    el("refreshRunsBtn").addEventListener("click", function () { fetchStatus(); });
+    el("reloadLogBtn").addEventListener("click", function () {
+      if (state.selectedRunId) fetchRunDetail(state.selectedRunId);
+    });
+    el("copyLogBtn").addEventListener("click", function () {
+      copyText(getActiveLogText(), el("copyLogBtn"));
+    });
+    el("logTabStdout").addEventListener("click", function () { state.activeLogTab = "stdout"; renderLogViewer(); });
+    el("logTabStderr").addEventListener("click", function () { state.activeLogTab = "stderr"; renderLogViewer(); });
+    el("logTabRequest").addEventListener("click", function () { state.activeLogTab = "request"; renderLogViewer(); });
+
+    // Wizard OS toggle & copy
+    el("wizardOsLinux").addEventListener("click", function () { setWizardOs("linux"); });
+    el("wizardOsWindows").addEventListener("click", function () { setWizardOs("windows"); });
+    el("copyWizardOneLinerBtn").addEventListener("click", function () {
+      copyText(el("wizardOneLiner").textContent, el("copyWizardOneLinerBtn"));
+    });
+    el("copyWizardReportCmdBtn").addEventListener("click", function () {
+      copyText(el("wizardLinuxReportCmd").textContent, el("copyWizardReportCmdBtn"));
+    });
+
+    // Settings
+    el("copyLanUrlBtn").addEventListener("click", function () { copyText(el("lanUrlVal").textContent, el("copyLanUrlBtn")); });
+    el("copyTsUrlBtn").addEventListener("click", function () { copyText(el("tsUrlVal").textContent, el("copyTsUrlBtn")); });
+    el("copyLocalTokenBtn").addEventListener("click", function () { copyText(el("localTokenPre").textContent, el("copyLocalTokenBtn")); });
+    el("copyHubPubKeyBtn").addEventListener("click", function () { copyText(el("hubPubKeyPre").textContent, el("copyHubPubKeyBtn")); });
+    el("copyPeerKeyRegBtn").addEventListener("click", function () { copyText(el("peerKeyRegCmd").textContent, el("copyPeerKeyRegBtn")); });
+
+    el("saveTokenBtn").addEventListener("click", function () {
+      var val = el("tokenInput").value.trim();
+      state.token = val;
+      try { localStorage.setItem(TOKEN_STORAGE_KEY, val); } catch (e) {}
+      el("tokenInput").value = "";
+      fetchStatus();
+    });
+    el("clearTokenBtn").addEventListener("click", function () {
+      state.token = "";
+      try {
+        localStorage.removeItem(TOKEN_STORAGE_KEY);
+        localStorage.removeItem(LEGACY_TOKEN_KEY);
+      } catch (e) {}
+      el("tokenInput").value = "";
+      fetchStatus();
+    });
+
+    el("manualAddForm").addEventListener("submit", submitManualAdd);
+    el("manualAddResetBtn").addEventListener("click", function () {
+      el("manualAddForm").reset();
+      hideAlert(el("manualAddAlert"));
+    });
+    el("submitPeerKeyBtn").addEventListener("click", submitPeerKey);
+  }
+
+  loadInitialToken();
+  renderQuickCommands();
+  bindEvents();
+  fetchStatus();
+  state.pollTimer = setInterval(fetchStatus, POLL_INTERVAL_MS);
+})();
+</script>
+</body>
+</html>

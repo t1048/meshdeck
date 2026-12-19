@@ -1,0 +1,9 @@
+{
+    "role": "new-pc",
+    "server": "http://192.0.2.10:8765",
+    "localServer": "http://127.0.0.1:8765",
+    "host": "HUB-PC",
+    "ip": "192.0.2.10",
+    "port": 8765,
+    "token": "REPLACE_WITH_48_HEX_TOKEN"
+}

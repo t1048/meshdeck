@@ -1,0 +1,52 @@
+{
+    "hosts": {
+        "hub-pc": {
+            "hostname": "HUB-PC",
+            "user": "your-user",
+            "lan": "192.0.2.10",
+            "tailscale": "hub-pc",
+            "mac": "00-00-00-00-00-01",
+            "os": "win11-pro",
+            "platform": "windows",
+            "role": "hub",
+            "antigravityRemoteSsh": false,
+            "engines": [
+                "agy",
+                "claude",
+                "cursor"
+            ]
+        },
+        "win-peer": {
+            "hostname": "WIN-PEER",
+            "user": "your-user",
+            "lan": "192.0.2.11",
+            "tailscale": "win-peer",
+            "mac": "00-00-00-00-00-02",
+            "os": "win11-home",
+            "platform": "windows",
+            "role": "peer",
+            "antigravityRemoteSsh": false,
+            "engines": [
+                "agy",
+                "claude",
+                "cursor"
+            ]
+        },
+        "linux-peer": {
+            "hostname": "LINUX-PEER",
+            "user": "your-user",
+            "platform": "linux",
+            "role": "peer",
+            "lan": "192.0.2.12",
+            "tailscale": "",
+            "mac": "00:00:00:00:00:03",
+            "os": "Linux Mint 22",
+            "antigravityRemoteSsh": true,
+            "engines": [
+                "agy",
+                "claude",
+                "cursor"
+            ]
+        }
+    }
+}
