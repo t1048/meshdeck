@@ -66,7 +66,8 @@ function ConvertTo-NormalizedRole {
     $warnKey = "$HostKey|$role"
     if (-not $script:WarnedUnknownRoles.ContainsKey($warnKey)) {
         $script:WarnedUnknownRoles[$warnKey] = $true
-        Write-Warning ("hosts.json: unknown role '{0}' for host '{1}'; treating as 'peer' (valid: hub, peer)" -f ([string]$RoleValue).Trim(), $HostKey)
+        # M-5 / spec 1.3 H2: warnings go to stderr so -Json stdout stays parseable.
+        [Console]::Error.WriteLine(("WARNING: hosts.json: unknown role '{0}' for host '{1}'; treating as 'peer' (valid: hub, peer)" -f ([string]$RoleValue).Trim(), $HostKey))
     }
     return 'peer'
 }
@@ -445,7 +446,8 @@ function Get-HubEndpoint {
     $hubOk = ($hubInfo.Status -eq 'ok' -or $hubInfo.Status -eq 'legacy')
     if ($hubInfo.Status -eq 'legacy' -and -not $script:WarnedLegacyHubEndpoint) {
         $script:WarnedLegacyHubEndpoint = $true
-        Write-Warning $hubInfo.Message
+        # M-5 / spec 1.3 H2: stderr, never stdout (powershell -File maps Write-Warning to stdout).
+        [Console]::Error.WriteLine('WARNING: ' + [string]$hubInfo.Message)
     }
 
     $linkPath = Join-Path (Join-Path $BridgeRoot 'state') 'hub-link.json'
@@ -1404,6 +1406,11 @@ function Get-AllCapabilities {
                 $results += (New-OfflineHostCapability -HostName $entry.Name -Note 'host_unreachable')
                 continue
             }
+            # m-7: same alias rule as pc.ps1 Assert-SafeSshAlias (\z rejects a trailing newline).
+            if ([string]::IsNullOrWhiteSpace([string]$resolved.Alias) -or [string]$resolved.Alias -cnotmatch '^[A-Za-z0-9._@][A-Za-z0-9._@-]*\z') {
+                $results += (New-OfflineHostCapability -HostName $entry.Name -Note 'unsafe_ssh_alias')
+                continue
+            }
 
             if ($entry.Platform -eq 'linux') {
                 $probeScript = Get-LinuxProbeScript -HostName $entry.Name
@@ -1747,9 +1754,15 @@ function Build-AgentCommand {
         $lines += "Set-Location -LiteralPath `$targetCwd"
     }
 
+    if ($Engine -eq 'agy' -or $Engine -eq 'cursor') {
+        # M-4: agy / cursor-agent take the prompt as an argument. Never hand it to PowerShell 5.1 native
+        # argument passing (splits on '"') nor to cmd.exe via a .cmd shim (runs '&' commands).
+        $lines += (Get-SafeNativeLaunchScript)
+    }
+
     switch ($Engine) {
         'agy' {
-            $lines += "& agy -p `$promptText --output-format json"
+            $lines += "exit (Invoke-SafeNative -N 'agy' -A @('-p', `$promptText, '--output-format', 'json'))"
         }
         'claude' {
             $permMode = 'plan'
@@ -1760,14 +1773,34 @@ function Build-AgentCommand {
             $lines += "`$promptText | & claude -p --output-format json --permission-mode $permMode$modelFlag"
         }
         'cursor' {
-            $forceFlag = ''
-            if ($AllowWrite) { $forceFlag = ' --force' }
-            $lines += "& cursor-agent -p `$promptText --output-format json$forceFlag"
+            $cursorArgs = "@('-p', `$promptText, '--output-format', 'json')"
+            if ($AllowWrite) { $cursorArgs = "@('-p', `$promptText, '--output-format', 'json', '--force')" }
+            $lines += "exit (Invoke-SafeNative -N 'cursor-agent' -A $cursorArgs)"
         }
     }
 
     $lines += "exit `$LASTEXITCODE"
     return ($lines -join "`n")
+}
+
+function Get-SafeNativeLaunchScript {
+    # Script fragment (M-4) defining Invoke-SafeNative: resolves a CLI to a real executable and starts it
+    # with System.Diagnostics.Process and MSVCRT/CommandLineToArgvW quoting, so every list item stays one argv
+    # entry. npm-style .cmd shims are bypassed by launching node.exe on the shim's target script. Other
+    # .cmd/.bat launchers are only used when no argument holds a character cmd.exe would interpret.
+    # Kept compact: Windows targets receive this script on the 8191-char cmd.exe command line (-EncodedCommand).
+    return @'
+function QA([string]$v){if($v.Length -gt 0 -and $v -notmatch '[\s"]'){return $v};$v=[regex]::Replace($v,'(\\*)"',{param($m)($m.Groups[1].Value*2)+'\"'});$v=[regex]::Replace($v,'(\\+)$',{param($m)$m.Groups[1].Value*2});'"'+$v+'"'}
+function Invoke-SafeNative([string]$N,[string[]]$A){
+$w=$false;$c=Get-Command $N -CommandType Application -EA 0|Select-Object -First 1;if(!$c){throw "$N not found on PATH"}
+$f=[string]$c.Source;$x=[IO.Path]::GetExtension($f).ToLowerInvariant()
+if($x -eq '.cmd' -or $x -eq '.bat'){$d=Split-Path -Parent $f;$m=[regex]::Match([IO.File]::ReadAllText($f),'"%~?dp0%?\\?([^"%]+\.[cm]?js)"');$j=$null;if($m.Success){$j=Join-Path $d $m.Groups[1].Value}
+if($j -and (Test-Path -LiteralPath $j)){$nd=Join-Path $d 'node.exe';if(!(Test-Path -LiteralPath $nd)){$nd=[string](Get-Command node.exe -CommandType Application -EA 0|Select-Object -First 1).Source};if(!$nd){throw 'node.exe not found'};$A=@($j)+$A;$f=$nd}
+else{foreach($q in $A){if($q -match '["%!^&|<>\r\n]'){throw "$N is a cmd.exe launcher ($f); refusing an argument with cmd.exe metacharacters"}};$w=$true}}
+$s=(($A|ForEach-Object{QA $_}) -join ' ');if($w){$s='/d /s /c "'+(QA $f)+' '+$s+'"';$f=$env:ComSpec}
+$i=New-Object Diagnostics.ProcessStartInfo;$i.FileName=$f;$i.Arguments=$s;$i.UseShellExecute=$false;$i.WorkingDirectory=(Get-Location).ProviderPath
+$p=[Diagnostics.Process]::Start($i);$p.WaitForExit();$p.ExitCode}
+'@
 }
 
 Export-ModuleMember -Function @(
