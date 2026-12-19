@@ -106,12 +106,12 @@ ps_b64_expr() {
     printf "([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')))" "$(b64_encode "$1")"
 }
 
-# Builds "powershell ... -EncodedCommand <utf16le-base64>". Full-line comments are dropped to keep the
-# command line short (cmd.exe limit 8191 chars).
+# Builds "powershell ... -EncodedCommand <utf16le-base64>". Full-line comments and leading indentation are
+# dropped to keep the command line short (cmd.exe limit 8191 chars). Scripts must not use here-strings.
 build_ps_encoded_cmd() {
     local enc
     # Progress records would reach stderr as CLIXML when stderr is not a console; switch them off.
-    enc="$( { printf '%s\n' "\$ProgressPreference = 'SilentlyContinue'"; { printf '%s' "$1" | grep -v '^[[:space:]]*#' || true; }; } | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
+    enc="$( { printf '%s\n' "\$ProgressPreference = 'SilentlyContinue'"; { printf '%s' "$1" | grep -v '^[[:space:]]*#' | sed 's/^[[:space:]]*//' || true; }; } | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
     printf 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand %s' "$enc"
 }
 
@@ -396,6 +396,11 @@ cmd_status() {
     self_id_init
     echo "=== MeshDeck Hosts (local: $local_hname, self: ${SELF_HOST_ID:-unknown}, hub: ${HUB_ID:-none} [$HUB_STATUS]) ==="
     while IFS= read -r host_id; do
+        # m-7: one invalid ID in hosts.json skips only that row instead of ending `pc status` (set -e).
+        if ! validate_host_alias "$host_id" 2>/dev/null; then
+            printf '%-12s SKIPPED    invalid host ID in hosts.json (not usable as an ssh alias)\n' "$(printf '%s' "$host_id" | LC_ALL=C tr -cd 'A-Za-z0-9._-' | cut -c1-32)"
+            continue
+        fi
         local hname huser hlan hplat
         hname="$(get_host_field "$host_id" "hostname")"
         huser="$(get_host_field "$host_id" "user")"
@@ -471,9 +476,21 @@ fi'
 # Linux: create directory "$1" and extract a tar stream from stdin into it.
 LINUX_PUSH_DIR_SCRIPT='mkdir -p -- "$1" && tar -xf - -C "$1"'
 
-# Linux: extract a single-file tar stream into the parent "$1", then rename "$1/$2" to "$3" when they differ.
-LINUX_PUSH_FILE_SCRIPT='mkdir -p -- "$1" && tar -xf - -C "$1" || exit $?
-if [ "$1/$2" != "$3" ]; then mv -f -- "$1/$2" "$3"; fi'
+# Linux: extract a single-file tar stream (entry "$2") into a private temporary folder inside the parent "$1",
+# move it onto "$3" (replacing an existing file of that name only) and remove the temporary folder. A file in
+# "$1" that has the sent file's own name is never touched (M-1).
+LINUX_PUSH_FILE_SCRIPT='mkdir -p -- "$1" || exit $?
+t=$(mktemp -d "$1/.meshdeck-push.XXXXXX") || exit $?
+rc=0
+if tar -xf - -C "$t"; then
+  if [ -d "$3" ]; then echo "ERROR: destination is a directory: $3" >&2; rc=1
+  elif [ ! -f "$t/$2" ]; then echo "ERROR: pushed entry missing: $2" >&2; rc=1
+  else mv -f -- "$t/$2" "$3" || rc=$?
+  fi
+else rc=$?
+fi
+rm -rf -- "$t"
+exit $rc'
 
 # Linux: write a tar stream of the contents of directory "$1" to stdout.
 LINUX_PULL_DIR_SCRIPT='tar -cf - -C "$1" .'
@@ -500,10 +517,42 @@ build_windows_push_dir_cmd() {
     build_ps_encoded_cmd "$ps"
 }
 
-# Windows: extract a single-file tar stream (entry $2) into the parent of $1, then rename it to $1.
+# Windows: resolve $1 to a full path (relative paths against the session's current folder, '/' accepted),
+# extract the single-file tar stream (entry $2) into a private temporary folder inside its parent, copy it
+# onto $1 (replacing only that file; a differently cased name is the same file) and remove the temporary
+# folder. A file in the parent that has the sent file's own name is never touched (B-1 / M-1).
+WINDOWS_PUSH_FILE_PS=$(cat <<'PSEOF'
+$d = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($d)
+$p = [IO.Path]::GetDirectoryName($d)
+if (-not $p) { [Console]::Error.WriteLine("ERROR: destination has no parent folder: $d"); exit 1 }
+if ([IO.Directory]::Exists($d)) { [Console]::Error.WriteLine("ERROR: destination is a directory: $d"); exit 1 }
+[void][IO.Directory]::CreateDirectory($p)
+$t = Join-Path $p ('.meshdeck-push.' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($t)
+$rc = 0
+try {
+    & tar.exe -xf - -C $t
+    $rc = $LASTEXITCODE
+    if ($rc -eq 0) {
+        $src = Join-Path $t $leaf
+        if (-not [IO.File]::Exists($src)) { [Console]::Error.WriteLine("ERROR: pushed entry missing: $leaf"); $rc = 1 }
+        elseif ([IO.File]::Exists($d)) { [IO.File]::Copy($src, $d, $true) }
+        else { [IO.File]::Move($src, $d) }
+    }
+} catch {
+    [Console]::Error.WriteLine("ERROR: $($_.Exception.Message)")
+    $rc = 1
+} finally {
+    Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue
+}
+exit $rc
+PSEOF
+)
+
 build_windows_push_file_cmd() {
     local ps
-    ps="\$d = $(ps_b64_expr "$1"); \$leaf = $(ps_b64_expr "$2"); \$p = Split-Path -Parent \$d; if (-not \$p) { \$p = '.' }; [void][IO.Directory]::CreateDirectory(\$p); & tar.exe -xf - -C \$p; if (\$LASTEXITCODE -ne 0) { exit \$LASTEXITCODE }; \$src = Join-Path \$p \$leaf; if (\$src -cne \$d) { if (Test-Path -LiteralPath \$d -PathType Leaf) { Remove-Item -LiteralPath \$d -Force }; [IO.File]::Move(\$src, \$d) }"
+    ps="\$d = $(ps_b64_expr "$1"); \$leaf = $(ps_b64_expr "$2")
+$WINDOWS_PUSH_FILE_PS"
     build_ps_encoded_cmd "$ps"
 }
 
@@ -746,16 +795,78 @@ build_linux_agent_cmd() {
     build_remote_cmd "bash -lc" "$LINUX_AGENT_SCRIPT" "$prompt" "$cwd" "$bin" "$@"
 }
 
-# Windows agent: prompt and cwd are base64-decoded inside PowerShell; flags are fixed words chosen by pc.sh.
+# Windows agent (B-2 / M-3): the prompt is NOT on the command line. pc.sh writes it to the ssh stdin (UTF-8,
+# no BOM) and the script reads it from its standard input, as pc.ps1 does (Build-AgentCommand -PromptFromStdin).
+# - claude: the prompt is piped to `claude -p` (claude reads the prompt from stdin), so no argument quoting at all.
+# - agy / cursor-agent take the prompt only as an argument. Windows PowerShell 5.1 does not escape '"' in native
+#   arguments, so the script builds the command line itself with the CommandLineToArgvW rules and starts the
+#   program through System.Diagnostics.Process. A .cmd/.bat shim is run through cmd.exe with every argument
+#   quoted; a prompt containing '"', '%', '!', CR or LF is refused there because cmd.exe cannot carry it safely.
+# Values set before this script: $bin, $d (cwd), $flags (array), $mode ('stdin' or 'argv').
+WINDOWS_AGENT_PS=$(cat <<'PSEOF'
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$ms = New-Object System.IO.MemoryStream
+[Console]::OpenStandardInput().CopyTo($ms)
+$raw = $ms.ToArray()
+$off = 0
+if ($raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF) { $off = 3 }
+$prompt = [System.Text.Encoding]::UTF8.GetString($raw, $off, $raw.Length - $off)
+if ($d) { Set-Location -LiteralPath $d }
+if ($mode -eq 'stdin') {
+    $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $prompt | & $bin -p @flags
+    exit $LASTEXITCODE
+}
+function ConvertTo-WinArg([string]$a, [bool]$force) {
+    if (-not $force -and $a -ne '' -and $a -notmatch '[\s"]') { return $a }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $n = 0
+    foreach ($c in $a.ToCharArray()) {
+        if ($c -eq [char]92) { $n++; continue }
+        if ($c -eq [char]34) { [void]$sb.Append([string][char]92 * (2 * $n + 1)) }
+        elseif ($n -gt 0) { [void]$sb.Append([string][char]92 * $n) }
+        [void]$sb.Append($c)
+        $n = 0
+    }
+    [void]$sb.Append([string][char]92 * (2 * $n))
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+$app = @(Get-Command -Name $bin -CommandType Application -ErrorAction Stop)[0]
+$exe = $app.Source
+$isBatch = ($exe -match '\.(cmd|bat)$')
+if ($isBatch -and $prompt -match '["%!\r\n]') {
+    [Console]::Error.WriteLine("ERROR: $bin is a .cmd/.bat shim; a prompt containing a double quote, %, !, or a line break cannot be passed to it safely. Rephrase the prompt or use --engine claude.")
+    exit 2
+}
+$argv = @('-p', $prompt) + @($flags)
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.UseShellExecute = $false
+if ($isBatch) {
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = '/d /s /c "' + ((@($exe) + $argv | ForEach-Object { ConvertTo-WinArg $_ $true }) -join ' ') + '"'
+} else {
+    $psi.FileName = $exe
+    $psi.Arguments = (($argv | ForEach-Object { ConvertTo-WinArg $_ $false }) -join ' ')
+}
+$proc = [System.Diagnostics.Process]::Start($psi)
+$proc.WaitForExit()
+exit $proc.ExitCode
+PSEOF
+)
+
 build_windows_agent_cmd() {
-    local prompt="$1" cwd="$2" bin="$3"
+    local cwd="$1" bin="$2" mode="$3"
     shift 3
     local flag flags=""
     for flag in "$@"; do
-        flags+=" $(ps_b64_expr "$flag")"
+        flags+="${flags:+, }$(ps_b64_expr "$flag")"
     done
     local ps
-    ps="\$p = $(ps_b64_expr "$prompt"); \$d = $(ps_b64_expr "$cwd"); if (\$d) { Set-Location -LiteralPath \$d }; & $(ps_b64_expr "$bin") -p \$p$flags"
+    ps="\$bin = $(ps_b64_expr "$bin"); \$d = $(ps_b64_expr "$cwd"); \$flags = @($flags); \$mode = '$mode'
+$WINDOWS_AGENT_PS"
     build_ps_encoded_cmd "$ps"
 }
 
@@ -811,18 +922,23 @@ cmd_agent() {
         '{runId:$runId, host:$host, engine:$engine, cwd:$cwd, allowWrite:$allowWrite, prompt:$prompt}' \
         > "$run_dir/request.json"
 
-    local bin_cmd exit_code=0
-    local -a engine_flags=()
+    local bin_cmd exit_code=0 win_mode="argv"
+    # Same flags as Build-AgentCommand (lib/Capability.psm1): --output-format json for every engine (the result
+    # is saved as stdout.json); claude: acceptEdits with --allow-write, plan otherwise; cursor: --force with --allow-write.
+    local -a engine_flags=(--output-format json)
     case "$engine" in
         agy)    bin_cmd="agy" ;;
         claude) bin_cmd="claude"
-                # Same permission modes as pc.ps1 / Capability.psm1: acceptEdits with --allow-write, plan otherwise.
+                win_mode="stdin"
                 if [[ "$allow_write" -eq 1 ]]; then
-                    engine_flags=(--permission-mode acceptEdits)
+                    engine_flags+=(--permission-mode acceptEdits)
                 else
-                    engine_flags=(--permission-mode plan)
+                    engine_flags+=(--permission-mode plan)
                 fi ;;
-        cursor) bin_cmd="cursor-agent" ;;
+        cursor) bin_cmd="cursor-agent"
+                if [[ "$allow_write" -eq 1 ]]; then
+                    engine_flags+=(--force)
+                fi ;;
         *)
             echo "ERROR: Unsupported engine: $engine (use agy|claude|cursor)" >&2
             exit 1 ;;
@@ -847,7 +963,8 @@ cmd_agent() {
                 > "$run_dir/stdout.json" 2> "$run_dir/stderr.log"
             exit_code=$?
         else
-            ssh -o BatchMode=yes "$alias" "$(build_windows_agent_cmd "$prompt" "$cwd" "$bin_cmd" "${engine_flags[@]}")" \
+            # The prompt travels on stdin (UTF-8, no BOM), never on the command line (B-2 / M-3).
+            printf '%s' "$prompt" | ssh -o BatchMode=yes "$alias" "$(build_windows_agent_cmd "$cwd" "$bin_cmd" "$win_mode" "${engine_flags[@]}")" \
                 > "$run_dir/stdout.json" 2> "$run_dir/stderr.log"
             exit_code=$?
         fi
@@ -1532,14 +1649,19 @@ cmd_doctor() {
             echo "[PASS] SSH port 22 reachable via $transport ($addr)"
             if ssh -o BatchMode=yes -o ConnectTimeout=5 "$alias" "echo MESHDECK_OK" 2>/dev/null | tr -d '\r' | grep -qx "MESHDECK_OK"; then
                 echo "[PASS] SSH login ($alias)"
-                local residue=""
+                local residue="" residue_rc=0
                 if [[ "$rplat" == "linux" ]]; then
-                    residue="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$alias" "$(build_linux_residue_cmd)" 2>/dev/null || true)"
+                    residue="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$alias" "$(build_linux_residue_cmd)" 2>/dev/null)" || residue_rc=$?
                     echo "[INFO] peer root: $(resolve_linux_peer_root "$alias" "$host_id")"
                 else
-                    residue="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$alias" "$(build_windows_residue_cmd)" 2>/dev/null || true)"
+                    residue="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$alias" "$(build_windows_residue_cmd)" 2>/dev/null)" || residue_rc=$?
                 fi
-                report_leftovers "peer" "$residue"
+                # m-6: the check scripts always exit 0; any other code means the check itself did not run.
+                if [[ "$residue_rc" -eq 0 ]]; then
+                    report_leftovers "peer" "$residue"
+                else
+                    echo "[WARN] peer legacy-name check failed (exit $residue_rc); leftovers were not checked"
+                fi
             else
                 echo "[FAIL] SSH login failed ($alias; key or sshd problem)"
                 fail=1
@@ -2043,6 +2165,12 @@ msg_filter_visible() {
             (((.from // "") | tostring | ascii_downcase) == $s)))'
 }
 
+# m-8: drop terminal control characters (C0 except tab/newline, DEL, and UTF-8 encoded C1 such as U+009B CSI)
+# so a message cannot move the cursor, recolour or retitle the terminal. Filter for text, stdin -> stdout.
+strip_control_chars() {
+    LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed 's/\xc2[\x80-\x9f]//g'
+}
+
 # Prints a JSON array (stdin): `--json` as-is, otherwise one line per message ("> " marks own messages).
 msg_print_list() {
     local json="$1"
@@ -2054,7 +2182,7 @@ msg_print_list() {
         .[] |
         (if ($s != "" and (((.from // "") | tostring | ascii_downcase) == $s)) then "> " else "" end) +
         "#\(.seq) \(.ts) \(.from) -> \(.to) [\(.kind)] " +
-        ((.text // "") | tostring | split("\n")[0] | rtrimstr("\r"))'
+        ((.text // "") | tostring | split("\n")[0] | rtrimstr("\r"))' | strip_control_chars
 }
 
 msg_send() {

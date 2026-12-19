@@ -569,9 +569,11 @@ function Split-SshdManagedBlocks {
         }
         $filtered.Add($line)
     }
+    # m-4: Unterminated is true when a BEGIN marker has no END; the caller must not rewrite sshd_config then.
     return [PSCustomObject]@{
         Filtered           = $filtered.ToArray()
         ExistingAllowUsers = $existingUsers.ToArray()
+        Unterminated       = $inManagedBlock
     }
 }
 
@@ -1060,6 +1062,12 @@ if ($pwshExists) {
 
 # Remove previously managed blocks (MeshDeck and legacy markers) and collect their AllowUsers
 $managedSplit = Split-SshdManagedBlocks -Lines $lines
+if ($managedSplit.Unterminated) {
+    # m-4: rewriting now would drop every line after the open BEGIN marker.
+    Write-Warn "sshd_config has a managed block (# BEGIN MESHDECK / TWO-PC-BRIDGE) without its END marker; it was left unchanged."
+    Write-Host "ERROR: Fix the markers in sshd_config by hand and re-run the installer." -ForegroundColor Red
+    exit 1
+}
 $filteredLines = @($managedSplit.Filtered)
 $allowedUsers = @(Get-SshdAllowUsers -CurrentUser $env:USERNAME -ExistingAllowUsers @($managedSplit.ExistingAllowUsers) -HostsConfig $hostsConfig)
 
