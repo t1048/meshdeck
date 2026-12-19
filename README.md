@@ -89,3 +89,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\tests\dashboard.Tes
 - **ネットワークアクセス制限**: `hub/server.ps1` および `bridge/dashboard/server.ps1` はループバック・プライベート LAN（RFC1918 / link-local）・Tailscale（CGNAT `100.64.0.0/10`）以外からの接続を拒否し、リモート操作にはトークン認証を必須としています。
 - **エージェント委譲は読み取り専用が既定**: `pc agent` およびダッシュボードからの実行は既定で読み取り専用です。書き込みを伴う `-AllowWrite` は必要な場合にのみ明示的に使用してください。
 - **インベントリ収集の安全設計**: `hub/handoff.ps1 inventory` は読み取り専用であり、パスワード・API キー・トークン・SSH 秘密鍵・ブラウザ Cookie 等は収集しません。
+
+## ライセンス
+
+[MIT License](LICENSE)
+
