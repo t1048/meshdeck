@@ -1456,7 +1456,7 @@
         <div class="step-head">
           <div class="step-title">
             <span class="step-num">1</span>
-            <span>追加したい PC で初回セットアップを実行</span>
+            <span>登録トークンを発行し、追加したい PC でコマンドを実行</span>
           </div>
           <div class="os-toggle" role="tablist">
             <button type="button" id="wizardOsLinux" class="os-btn active-linux">Linux (Mint / Ubuntu)</button>
@@ -1465,19 +1465,49 @@
         </div>
 
         <div id="wizardStep1Desc" class="muted" style="font-size:0.82rem; margin-bottom:8px;">
-          追加したい Linux PC のターミナルで以下の 1 行を実行してください。導入からこのハブへの登録通知まで 1 回で完結します。
+          「コマンドを発行」を押すと、この PC 専用の 1 行コマンド（登録トークン付き）が表示されます。
         </div>
-        <div class="code-row">
-          <pre id="wizardOneLiner" class="code-box"></pre>
-          <button type="button" id="copyWizardOneLinerBtn" class="btn-sm btn-primary">コピー</button>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px;">
+          <label style="font-size:0.8rem; display:flex; align-items:center; gap:4px;">
+            <input type="checkbox" id="wizardReplaceChk"> 既存のピアを更新
+          </label>
+          <input type="text" id="wizardHostIdInput" autocomplete="off" placeholder="ホスト ID（任意。例: mint-note）" style="width:210px; padding:5px 9px;">
+          <select id="wizardReplaceSelect" class="hidden" style="padding:5px 9px;"></select>
+          <button type="button" id="wizardIssueBtn" class="btn-sm btn-primary">コマンドを発行</button>
+        </div>
+        <div id="wizardIssueAlert" class="alert hidden"></div>
+
+        <div id="wizardIssued" class="hidden">
+          <div class="alert alert-warn" style="margin-bottom:8px;">通信は暗号化されていません。ハブ鍵とピア鍵の指紋を必ず照合してください。</div>
+          <div id="wizardCmdLanWrap">
+            <div class="muted" style="font-size:0.76rem; margin-bottom:3px;">LAN から</div>
+            <div class="code-row">
+              <pre id="wizardOneLiner" class="code-box"></pre>
+              <button type="button" id="copyWizardOneLinerBtn" class="btn-sm btn-primary">コピー</button>
+            </div>
+          </div>
+          <div id="wizardCmdTsWrap" style="margin-top:6px;">
+            <div class="muted" style="font-size:0.76rem; margin-bottom:3px;">Tailscale から</div>
+            <div class="code-row">
+              <pre id="wizardOneLinerTs" class="code-box"></pre>
+              <button type="button" id="copyWizardOneLinerTsBtn" class="btn-sm">コピー</button>
+            </div>
+          </div>
+          <div class="mono" style="font-size:0.78rem; margin-top:8px;">ハブ鍵の指紋: <strong id="wizardHubFpr"></strong></div>
+          <div class="muted" style="font-size:0.76rem; margin-top:4px;">
+            トークン ID <span id="wizardTokenId" class="mono"></span>
+            ／ ダウンロード期限 <span id="wizardExpires" class="mono"></span>
+            ／ 登録期限 <span id="wizardEnrollExpires" class="mono"></span>
+            （コマンドは 1 台・1 回限り。期限が切れたら発行し直してください）
+          </div>
         </div>
 
         <details class="sub-fold">
-          <summary>別 LAN 等で初回登録が届かなかった場合（後から再送信 / 手動ダウンロード）</summary>
+          <summary>別 LAN 等で初回登録が届かなかった場合（登録情報の再送信）</summary>
           <div class="sub-fold-body">
             <div id="wizardLinuxFallback">
               <div class="muted" style="font-size:0.79rem; margin-bottom:6px;">
-                導入済みスクリプトからハブへ登録情報のみ再送信できます（Tailscale 接続後は <code id="wizardTsHintUrl">http://&lt;TAILSCALE_HOST&gt;:8766</code> も指定可）。
+                導入済みの Linux PC から、ハブへ登録情報だけを再送信できます（上でトークンを発行すると表示されます。トークンは 1 回限り）。
               </div>
               <div class="code-row" style="margin-bottom:10px;">
                 <pre id="wizardLinuxReportCmd" class="code-box"></pre>
@@ -1485,10 +1515,19 @@
               </div>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
-              <a class="btn-link btn-xs" href="/download/bridge-setup.zip" download>bridge-setup.zip をダウンロード</a>
               <a class="btn-link btn-xs" href="/download/hub.pub" download>hub.pub をダウンロード</a>
               <span id="wizardZipMeta" class="muted mono" style="font-size:0.74rem;"></span>
             </div>
+          </div>
+        </details>
+
+        <details class="sub-fold" id="wizardTokensFold">
+          <summary>発行済みの登録トークン</summary>
+          <div class="sub-fold-body">
+            <div style="margin-bottom:6px;">
+              <button type="button" id="wizardTokensRefreshBtn" class="btn-xs">一覧を更新</button>
+            </div>
+            <div id="wizardTokensList" style="font-size:0.78rem;"></div>
           </div>
         </details>
       </div>
@@ -1572,6 +1611,8 @@
     runs: [],
     activeTab: "fleet",
     wizardOs: "linux",
+    issuedToken: null,
+    enrollTokens: [],
     pendingDraftIds: {},
     lastPendingSig: "",
     lastApproved: null,
@@ -2585,6 +2626,7 @@
   function openAddModal(focusStep2) {
     el("addPcBackdrop").classList.remove("hidden");
     renderWizardStep1();
+    loadEnrollTokens();
     renderWizardPending(true);
     renderWizardStep3();
     if (focusStep2) {
@@ -2601,34 +2643,204 @@
 
   function setWizardOs(osName) {
     state.wizardOs = osName === "windows" ? "windows" : "linux";
+    // A token is issued for one platform; after switching OS the user issues a new one (the old one stays in the list).
+    if (state.issuedToken && state.issuedToken.platform !== "any" && state.issuedToken.platform !== state.wizardOs) {
+      state.issuedToken = null;
+    }
     renderWizardStep1();
   }
 
+  function hostIdExists(hostId) {
+    if (!hostId) return false;
+    return (state.hosts || []).some(function (h) { return h && h.id === hostId; });
+  }
+
+  function syncReplaceSelect() {
+    var sel = el("wizardReplaceSelect");
+    var prev = sel.value;
+    clearNode(sel);
+    var first = document.createElement("option");
+    first.value = "";
+    first.textContent = "更新するピアを選択";
+    sel.appendChild(first);
+    (state.hosts || []).forEach(function (h) {
+      if (!h || h.role === "hub") return;
+      var opt = document.createElement("option");
+      opt.value = h.id;
+      opt.textContent = h.id + (h.hostname ? " (" + h.hostname + ")" : "");
+      sel.appendChild(opt);
+    });
+    if (prev && Array.prototype.some.call(sel.options, function (o) { return o.value === prev; })) sel.value = prev;
+  }
+
   function renderWizardStep1() {
+    // Spec 3.9 (M-3): commands come only from POST /api/enroll-tokens (no token-less command is built here).
     var isLin = state.wizardOs === "linux";
+    var plat = isLin ? "linux" : "windows";
     el("wizardOsLinux").className = "os-btn" + (isLin ? " active-linux" : "");
     el("wizardOsWindows").className = "os-btn" + (!isLin ? " active-win" : "");
 
-    var base = getHubBaseUrl();
-    var tsClean = (state.tailscaleUrl || "http://<TAILSCALE_HOST>:8766").replace(/\/+$/, "");
-    el("wizardTsHintUrl").textContent = tsClean;
+    var replace = el("wizardReplaceChk").checked;
+    el("wizardHostIdInput").classList.toggle("hidden", replace);
+    el("wizardReplaceSelect").classList.toggle("hidden", !replace);
+    syncReplaceSelect();
+    el("wizardIssueBtn").disabled = !state.authorized;
+    el("wizardStep1Desc").textContent = (isLin
+      ? "追加したい Linux PC のターミナルで実行する 1 行コマンドを発行します。"
+      : "追加したい Windows PC の管理者 PowerShell で実行する 1 行コマンドを発行します。") +
+      " 導入からこのハブへの登録通知まで 1 回で完結します。" +
+      (replace ? "（既存のピアの更新: 同じホスト ID のまま登録し直します）" : "") +
+      (state.authorized ? "" : " ※発行には認証が必要です。");
+    el("wizardLinuxFallback").classList.toggle("hidden", !isLin);
 
-    if (isLin) {
-      el("wizardStep1Desc").textContent = "追加したい Linux PC のターミナルで以下の 1 行を実行してください。導入からこのハブへの登録通知まで 1 回で完結します。";
-      el("wizardOneLiner").textContent = "curl -fsSL " + base + "/download/setup-linux.sh | bash";
-      el("wizardLinuxFallback").classList.remove("hidden");
-      el("wizardLinuxReportCmd").textContent = "~/PCsetup/setup/install-bridge.sh --report-only --hub-url " + base;
-    } else {
-      el("wizardStep1Desc").textContent = "追加したい Windows PC の管理者 PowerShell で以下の 1 行を実行してください。導入からこのハブへの登録通知まで 1 回で完結します。";
-      el("wizardOneLiner").textContent = "irm " + base + "/download/setup-windows.ps1 | iex";
-      el("wizardLinuxFallback").classList.add("hidden");
+    var t = state.issuedToken;
+    if (!t) {
+      el("wizardIssued").classList.add("hidden");
+      el("wizardOneLiner").textContent = "";
+      el("wizardOneLinerTs").textContent = "";
+      el("wizardLinuxReportCmd").textContent = "（トークンを発行すると表示されます）";
+      return;
     }
+    el("wizardIssued").classList.remove("hidden");
+    var lanCmd = (t.commands && t.commands[plat]) ? t.commands[plat] : "";
+    var tsCmd = (t.commandsTailscale && t.commandsTailscale[plat]) ? t.commandsTailscale[plat] : "";
+    el("wizardCmdLanWrap").classList.toggle("hidden", !lanCmd);
+    el("wizardCmdTsWrap").classList.toggle("hidden", !tsCmd);
+    el("wizardOneLiner").textContent = lanCmd;
+    el("wizardOneLinerTs").textContent = tsCmd;
+    el("wizardHubFpr").textContent = t.hubFingerprint || "(不明)";
+    el("wizardTokenId").textContent = t.id || "";
+    el("wizardExpires").textContent = formatTime(t.expiresAt);
+    el("wizardEnrollExpires").textContent = formatTime(t.enrollExpiresAt);
+    var hubUrl = (t.urls && (t.urls.lan || t.urls.tailscale)) || "";
+    el("wizardLinuxReportCmd").textContent = hubUrl
+      ? "~/meshdeck/setup/install-bridge.sh --report-only --hub-url " + hubUrl + " --enroll-token " + t.token
+      : "（ハブの URL がありません）";
+  }
+
+  function issueEnrollToken() {
+    var alertEl = el("wizardIssueAlert");
+    var btn = el("wizardIssueBtn");
+    hideAlert(alertEl);
+    var replace = el("wizardReplaceChk").checked;
+    var hostId = replace ? el("wizardReplaceSelect").value : el("wizardHostIdInput").value.trim().toLowerCase();
+    if (replace && !hostId) {
+      showAlert(alertEl, "warn", "更新するピアを選んでください。");
+      return;
+    }
+    var payload = { platform: state.wizardOs, replace: replace };
+    if (hostId) payload.hostId = hostId;
+    btn.disabled = true;
+    apiPost("/api/enroll-tokens", payload)
+      .then(function (r) {
+        if (!r.ok) {
+          showAlert(alertEl, "err", "発行失敗 (" + r.status + " " + (r.json.error || "") + "): " + (r.json.message || ""));
+          return;
+        }
+        state.issuedToken = r.json;
+        renderWizardStep1();
+        loadEnrollTokens();
+      })
+      .catch(function (err) {
+        showAlert(alertEl, "err", "通信エラー: " + err.message);
+      })
+      .finally(function () {
+        btn.disabled = !state.authorized;
+      });
+  }
+
+  function loadEnrollTokens() {
+    if (!state.authorized) {
+      state.enrollTokens = [];
+      renderEnrollTokens();
+      return;
+    }
+    apiGet("/api/enroll-tokens")
+      .then(function (r) {
+        state.enrollTokens = (r.ok && Array.isArray(r.json.tokens)) ? r.json.tokens : [];
+        renderEnrollTokens();
+      })
+      .catch(function () { /* keep the previous list */ });
+  }
+
+  function renderEnrollTokens() {
+    var wrap = el("wizardTokensList");
+    clearNode(wrap);
+    var list = (state.enrollTokens || []).slice().reverse();
+    if (list.length === 0) {
+      var none = document.createElement("div");
+      none.className = "muted";
+      none.textContent = state.authorized ? "発行済みのトークンはありません。" : "一覧の表示には認証が必要です。";
+      wrap.appendChild(none);
+      return;
+    }
+    var stateLabel = { "active": "有効", "enroll-only": "登録のみ可", "used": "使用済み", "expired": "期限切れ", "revoked": "失効" };
+    list.forEach(function (t) {
+      var row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.flexWrap = "wrap";
+      row.style.alignItems = "center";
+      row.style.gap = "8px";
+      row.style.padding = "4px 0";
+      row.style.borderBottom = "1px solid var(--border)";
+
+      var idEl = document.createElement("span");
+      idEl.className = "mono";
+      idEl.textContent = t.id;
+      row.appendChild(idEl);
+
+      var st = document.createElement("span");
+      var live = (t.state === "active" || t.state === "enroll-only");
+      st.className = "badge " + (t.state === "active" ? "badge-ok" : (t.state === "enroll-only" ? "badge-warn" : "badge-muted"));
+      st.textContent = stateLabel[t.state] || t.state;
+      row.appendChild(st);
+
+      var info = document.createElement("span");
+      info.className = "muted";
+      info.textContent = (t.platform || "any") + (t.hostId ? " / " + t.hostId : "") + (t.replace ? "（更新）" : "") +
+        " / 登録期限 " + formatTime(t.enrollExpiresAt);
+      row.appendChild(info);
+
+      if (live) {
+        var rv = document.createElement("button");
+        rv.type = "button";
+        rv.className = "btn-xs btn-danger";
+        rv.textContent = "失効";
+        rv.disabled = !state.authorized;
+        rv.addEventListener("click", function () { revokeEnrollToken(t.id, rv); });
+        row.appendChild(rv);
+      }
+      wrap.appendChild(row);
+    });
+  }
+
+  function revokeEnrollToken(id, btn) {
+    if (btn) btn.disabled = true;
+    apiPost("/api/enroll-tokens/revoke", { id: id })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("失効に失敗しました: " + (r.json.error || ("HTTP " + r.status)), "err");
+          if (btn) btn.disabled = false;
+          return;
+        }
+        if (state.issuedToken && state.issuedToken.id === id) {
+          state.issuedToken = null;
+          renderWizardStep1();
+        }
+        showToast("トークン " + id + " を失効させました", "info");
+        loadEnrollTokens();
+      })
+      .catch(function (err) {
+        showToast("失効エラー: " + err.message, "err");
+        if (btn) btn.disabled = false;
+      });
   }
 
   function buildPendingSig(list, auth) {
     var parts = [auth ? "1" : "0"];
     list.forEach(function (p) {
-      parts.push([p.pendingId || "", p.suggestedId || "", p.platform || "", p.hostname || "", p.user || "", p.lan || "", p.tailscale || "", p.hasPubKey ? "1" : "0", p.receivedAt || ""].join("|"));
+      parts.push([p.pendingId || "", p.suggestedId || "", p.platform || "", p.hostname || "", p.user || "", p.lan || "", p.tailscale || "", p.hasPubKey ? "1" : "0", p.receivedAt || "",
+        p.fingerprint || "", p.updateOf || "", p.existingFingerprint || "", (p.duplicateOf || []).join(","), hostIdExists(p.suggestedId) ? "1" : "0"].join("|"));
     });
     return parts.join(";;");
   }
@@ -2740,6 +2952,8 @@
       if (p.tailscale) pairs.push(["TS", p.tailscale]);
       if (p.os) pairs.push(["OS", p.os]);
       if (p.mac) pairs.push(["MAC", p.mac]);
+      if (p.sourceIp) pairs.push(["送信元", p.sourceIp]);
+      if (p.tokenId) pairs.push(["トークン", p.tokenId]);
       pairs.forEach(function (pair) {
         var sp = document.createElement("span");
         sp.textContent = pair[0] + ":";
@@ -2749,6 +2963,65 @@
         meta.appendChild(sp);
       });
       card.appendChild(meta);
+
+      // Spec 3.8: the peer key fingerprint must be compared with the one shown on the peer.
+      var fprRow = document.createElement("div");
+      fprRow.className = "mono";
+      fprRow.style.fontSize = "0.78rem";
+      fprRow.style.margin = "4px 0";
+      fprRow.textContent = "ピア鍵の指紋: " + (p.fingerprint || "(不明)");
+      card.appendChild(fprRow);
+
+      if (Array.isArray(p.duplicateOf) && p.duplicateOf.length > 0) {
+        var dupEl = document.createElement("div");
+        dupEl.className = "alert alert-warn";
+        dupEl.style.margin = "4px 0";
+        dupEl.textContent = "重複の可能性: " + p.duplicateOf.join(", ") + "（hostname・LAN・ID のいずれかが一致。古い登録待ちは自動では消えません）";
+        card.appendChild(dupEl);
+      }
+
+      // Spec 3.9 / 3.10 (M-4): updating an existing ID shows the old and new key fingerprints side by side.
+      var existingId = p.updateOf || (hostIdExists(p.suggestedId) ? p.suggestedId : "");
+      if (existingId) {
+        var cmp = document.createElement("div");
+        cmp.style.fontSize = "0.78rem";
+        cmp.style.margin = "4px 0";
+        cmp.style.padding = "6px 9px";
+        cmp.style.borderRadius = "6px";
+        cmp.style.border = "1px solid var(--border)";
+        var same = !!(p.existingFingerprint && p.fingerprint && p.existingFingerprint === p.fingerprint);
+        var head = document.createElement("div");
+        head.style.fontWeight = "700";
+        head.textContent = "既存のホスト「" + existingId + "」の更新" + (p.updateOf ? "（既存ピアの再登録）" : "（推奨 ID が登録済み）");
+        cmp.appendChild(head);
+        var oldRow = document.createElement("div");
+        oldRow.className = "mono";
+        oldRow.textContent = "既存の鍵: " + (p.existingFingerprint || "(なし／不明)");
+        cmp.appendChild(oldRow);
+        var newRow = document.createElement("div");
+        newRow.className = "mono";
+        newRow.textContent = "新しい鍵: " + (p.fingerprint || "(不明)");
+        cmp.appendChild(newRow);
+        var verdict = document.createElement("div");
+        verdict.style.fontWeight = "700";
+        verdict.style.color = same ? "var(--ok)" : "var(--err)";
+        verdict.textContent = same ? "鍵は同じ（更新）" : "鍵が変わります";
+        cmp.appendChild(verdict);
+        card.appendChild(cmp);
+      }
+
+      if (p.publicKey) {
+        var keyFold = document.createElement("details");
+        keyFold.className = "sub-fold";
+        var keySum = document.createElement("summary");
+        keySum.textContent = "公開鍵（全文）";
+        keyFold.appendChild(keySum);
+        var keyPre = document.createElement("pre");
+        keyPre.className = "code-box";
+        keyPre.textContent = p.publicKey;
+        keyFold.appendChild(keyPre);
+        card.appendChild(keyFold);
+      }
 
       var acts = document.createElement("div");
       acts.className = "pending-actions";
@@ -2785,7 +3058,7 @@
       dismissBtn.disabled = !state.authorized;
 
       approveBtn.addEventListener("click", function () {
-        approvePendingHost(pid, idInput, approveBtn, dismissBtn);
+        approvePendingHost(p, idInput, approveBtn, dismissBtn);
       });
       dismissBtn.addEventListener("click", function () {
         dismissPendingHost(pid, approveBtn, dismissBtn);
@@ -2811,9 +3084,10 @@
     }
   }
 
-  function approvePendingHost(pendingId, idInput, approveBtn, dismissBtn) {
+  function approvePendingHost(p, idInput, approveBtn, dismissBtn) {
     var alertEl = el("wizardPendingAlert");
     hideAlert(alertEl);
+    var pendingId = p.pendingId || "";
     var hostId = idInput.value.trim().toLowerCase();
     if (!hostId) {
       showAlert(alertEl, "warn", "Host ID を入力してください。");
@@ -2821,15 +3095,28 @@
       return;
     }
 
+    var payload = { pendingId: pendingId, id: hostId };
+    // Spec 1.5 / 3.9 (M-4): an existing ID is only overwritten after an explicit confirmation of both fingerprints.
+    if (hostIdExists(hostId)) {
+      var knownOld = (hostId === (p.updateOf || p.suggestedId)) ? (p.existingFingerprint || "(なし／不明)") : "(このカードでは不明)";
+      var same = !!(p.existingFingerprint && p.fingerprint && hostId === (p.updateOf || p.suggestedId) && p.existingFingerprint === p.fingerprint);
+      var msg = "ID「" + hostId + "」は登録済みです。設定を更新し、鍵を置き換えます。\n\n" +
+        "既存の鍵: " + knownOld + "\n新しい鍵: " + (p.fingerprint || "(不明)") + "\n\n" +
+        (same ? "鍵は同じです（更新）。" : "鍵が変わります。ピアの画面に表示された指紋と一致することを確かめてください。") +
+        "\n\n更新して承認しますか？";
+      if (!window.confirm(msg)) return;
+      payload.overwrite = true;
+    }
+
     approveBtn.disabled = true;
     dismissBtn.disabled = true;
     var orig = approveBtn.textContent;
     approveBtn.textContent = "登録中...";
 
-    apiPost("/api/pending/approve", { pendingId: pendingId, id: hostId })
+    apiPost("/api/pending/approve", payload)
       .then(function (r) {
         if (!r.ok) {
-          showAlert(alertEl, "err", "承認失敗 (" + r.status + "): " + (r.json.error || "unknown error"));
+          showAlert(alertEl, "err", "承認失敗 (" + r.status + "): " + (r.json.error || "unknown error") + (r.json.message ? " - " + r.json.message : ""));
           approveBtn.textContent = orig;
           approveBtn.disabled = !state.authorized;
           dismissBtn.disabled = !state.authorized;
@@ -3551,6 +3838,12 @@
     el("copyWizardReportCmdBtn").addEventListener("click", function () {
       copyText(el("wizardLinuxReportCmd").textContent, el("copyWizardReportCmdBtn"));
     });
+    el("copyWizardOneLinerTsBtn").addEventListener("click", function () {
+      copyText(el("wizardOneLinerTs").textContent, el("copyWizardOneLinerTsBtn"));
+    });
+    el("wizardIssueBtn").addEventListener("click", issueEnrollToken);
+    el("wizardReplaceChk").addEventListener("change", function () { renderWizardStep1(); });
+    el("wizardTokensRefreshBtn").addEventListener("click", loadEnrollTokens);
 
     // Settings
     el("copyLanUrlBtn").addEventListener("click", function () { copyText(el("lanUrlVal").textContent, el("copyLanUrlBtn")); });

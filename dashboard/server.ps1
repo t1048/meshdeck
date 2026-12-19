@@ -24,7 +24,8 @@ $IndexFile = Join-Path $DashboardDir "index.html"
 $MsgTokensFile = Join-Path $StateDir "msg-tokens.json"
 $HubPubKeyFile = Join-Path (Join-Path $env:USERPROFILE ".ssh") "id_ed25519_bridge.pub"
 $OutgoingDir = Join-Path $StateDir "dist"
-$SetupZipFile = Join-Path $OutgoingDir "bridge-setup.zip"
+$SetupZipFile = Join-Path $OutgoingDir "meshdeck-setup.zip"
+$EnrollTokensFile = Join-Path $StateDir "enroll-tokens.json"
 $RegisterScriptPath = Join-Path (Join-Path $BridgeRoot "setup") "Register-PeerKey.ps1"
 $CapabilityModulePath = Join-Path (Join-Path $BridgeRoot "lib") "Capability.psm1"
 $PcScriptPath = Join-Path $BridgeRoot "pc.ps1"
@@ -36,6 +37,11 @@ $HostIdPattern = '^[a-z0-9][a-z0-9-]{0,31}$'
 $NewHostIdPattern = '^[a-z0-9][a-z0-9-]{1,31}$'
 $UserNamePattern = '^[A-Za-z0-9._-]{1,32}$'
 $SshPubKeyPattern = '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))\s+[A-Za-z0-9+/=]+(\s+.*)?$'
+# Spec 3.1 / 3.7: enrollment token format and limits.
+$EnrollTokenPattern = '^enr_[A-Za-z0-9_-]{43}$'
+$MaxEnrollBodyBytes = [long]16384 # 16 KiB
+$MaxActiveEnrollTokens = 10
+$MaxPendingHosts = 20
 
 foreach ($d in @($DashboardDir, $StateDir, $KeysDir, $RunsDir, $ConfigDir, $OutgoingDir)) {
     if (-not (Test-Path -LiteralPath $d)) {
@@ -266,6 +272,266 @@ function Get-HubKeyFingerprint {
     }
 }
 
+$script:KeyFingerprintCache = @{}
+
+function Get-SshKeyFileFingerprint {
+    # OpenSSH-style "SHA256:..." of a public key file via `ssh-keygen -l -E sha256 -f` (A1: no FromBase64String + SHA256,
+    # which Defender/AMSI flags). Cached per path + timestamp. '' when unavailable or invalid.
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    try {
+        $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+        $stamp = "$($fi.LastWriteTimeUtc.Ticks)/$($fi.Length)"
+        $cacheKey = $fi.FullName.ToLowerInvariant()
+        if ($script:KeyFingerprintCache.ContainsKey($cacheKey) -and $script:KeyFingerprintCache[$cacheKey].Stamp -eq $stamp) {
+            return $script:KeyFingerprintCache[$cacheKey].Value
+        }
+        $value = Invoke-SshKeygenFingerprint -Path $fi.FullName
+        $script:KeyFingerprintCache[$cacheKey] = @{ Stamp = $stamp; Value = $value }
+        return $value
+    } catch {
+        return ""
+    }
+}
+
+function Invoke-SshKeygenFingerprint {
+    # Returns "SHA256:..." or '' (ssh-keygen missing, or the key could not be parsed).
+    param([string]$Path)
+    $kg = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+    if ($null -eq $kg -or [string]::IsNullOrWhiteSpace($kg.Source)) { return "" }
+    $res = Invoke-ExternalSync -FilePath $kg.Source -Arguments "-l -E sha256 -f `"$Path`"" -TimeoutMs 5000
+    if ($res.ExitCode -eq 0 -and $res.Stdout -match '(SHA256:[A-Za-z0-9+/=]+)') {
+        return $Matches[1]
+    }
+    return ""
+}
+
+function Test-SshKeygenAvailable {
+    $kg = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+    return ($null -ne $kg -and -not [string]::IsNullOrWhiteSpace($kg.Source))
+}
+
+function Get-SshPublicKeyTextFingerprint {
+    # Fingerprint of a one-line public key given as text (written to a temp file for ssh-keygen). '' when unavailable/invalid.
+    param([string]$PublicKey)
+    if ([string]::IsNullOrWhiteSpace($PublicKey)) { return "" }
+    $tmp = Join-Path $StateDir (".pubkey-" + [guid]::NewGuid().ToString("N") + ".tmp")
+    try {
+        [System.IO.File]::WriteAllText($tmp, $PublicKey.Trim() + "`n", $Utf8NoBom)
+        return (Invoke-SshKeygenFingerprint -Path $tmp)
+    } catch {
+        return ""
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Get-SshKeyBlob {
+    # Second column of an OpenSSH public key line ('' when absent). Same blob <=> same fingerprint.
+    param([string]$PublicKey)
+    if ([string]::IsNullOrWhiteSpace($PublicKey)) { return "" }
+    $parts = @($PublicKey.Trim() -split '\s+')
+    if ($parts.Count -lt 2) { return "" }
+    return [string]$parts[1]
+}
+
+function Test-Base64Text {
+    # Structural base64 check (alphabet, padding, length % 4) without [Convert]::FromBase64String (AMSI, see A1).
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if (($Text.Length % 4) -ne 0) { return $false }
+    return ($Text -match '^[A-Za-z0-9+/]+={0,2}$')
+}
+
+function ConvertTo-UtcDateTimeOffset {
+    # Spec 3.2 (m-11): pwsh 7 turns ISO strings into DateTime, Windows PowerShell 5.1 keeps strings. Normalize both to UTC.
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    try {
+        if ($Value -is [DateTimeOffset]) { return $Value.ToUniversalTime() }
+        if ($Value -is [DateTime]) { return ([DateTimeOffset]::new($Value.ToUniversalTime())) }
+        $s = ([string]$Value).Trim()
+        if ([string]::IsNullOrWhiteSpace($s)) { return $null }
+        return ([DateTimeOffset]::Parse($s, [System.Globalization.CultureInfo]::InvariantCulture)).ToUniversalTime()
+    } catch {
+        return $null
+    }
+}
+
+function Format-UtcStamp {
+    param([DateTimeOffset]$Value)
+    return $Value.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function New-EnrollTokenPlain {
+    # Spec 3.1: "enr_" + base64url(32 random bytes) without padding (43 chars) = 47 chars.
+    $bytes = New-Object byte[] 32
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $b64 = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    return "enr_" + $b64
+}
+
+function Get-EnrollTokenHash {
+    # Spec 3.1: only the lower-case SHA-256 hex of the token is stored.
+    param([string]$Plain)
+    return (Get-BytesSha256Hex -Bytes ($Utf8NoBom.GetBytes($Plain)))
+}
+
+function Read-EnrollTokenStore {
+    # Returns a List of ordered dictionaries (state/enroll-tokens.json). Missing / broken file -> empty list.
+    $list = New-Object System.Collections.Generic.List[object]
+    if (-not (Test-Path -LiteralPath $EnrollTokensFile -PathType Leaf)) { return ,$list }
+    try {
+        $raw = [System.IO.File]::ReadAllText($EnrollTokensFile, $Utf8NoBom)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return ,$list }
+        $parsed = $raw | ConvertFrom-Json
+        foreach ($t in @(Get-PropVal -Obj $parsed -Name "tokens" -Default @())) {
+            if ($null -eq $t) { continue }
+            $rec = [ordered]@{}
+            foreach ($k in @("id", "sha256", "createdAt", "expiresAt", "enrollExpiresAt", "platform", "hostId", "replace", "usedAt", "usedByPendingId", "revokedAt")) {
+                $v = Get-PropVal -Obj $t -Name $k -Default $null
+                if ($null -ne $v -and @("createdAt", "expiresAt", "enrollExpiresAt", "usedAt", "revokedAt") -contains $k) {
+                    $dto = ConvertTo-UtcDateTimeOffset $v
+                    $v = if ($null -ne $dto) { Format-UtcStamp $dto } else { $null }
+                }
+                $rec[$k] = $v
+            }
+            $rec["replace"] = [bool]$rec["replace"]
+            if ($null -eq $rec["hostId"]) { $rec["hostId"] = "" }
+            if ($null -eq $rec["platform"]) { $rec["platform"] = "any" }
+            $list.Add($rec)
+        }
+    } catch {
+        Write-DashboardLog "Failed to parse enroll-tokens.json: $($_.Exception.Message)"
+    }
+    return ,$list
+}
+
+function Save-EnrollTokenStore {
+    # Spec 3.1: drop records 24 h after expiry (enrollExpiresAt) / use / revocation, then save atomically (m-10).
+    param([Parameter(Mandatory = $true)][System.Collections.Generic.List[object]]$Tokens)
+    $now = [DateTimeOffset]::UtcNow
+    $keep = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $Tokens) {
+        $drop = $false
+        foreach ($k in @("enrollExpiresAt", "usedAt", "revokedAt")) {
+            $dto = ConvertTo-UtcDateTimeOffset $t[$k]
+            if ($null -ne $dto -and $now -ge $dto.AddHours(24)) { $drop = $true }
+        }
+        if (-not $drop) { $keep.Add($t) }
+    }
+    $rootObj = [ordered]@{ version = 1; tokens = @($keep.ToArray()) }
+    $json = ConvertTo-Json -InputObject $rootObj -Depth 6
+    Save-TextFileAtomic -Path $EnrollTokensFile -Text ($json + "`r`n") -TempPrefix ".enroll-tokens-"
+    $Tokens.Clear()
+    foreach ($t in $keep) { $Tokens.Add($t) }
+}
+
+function Get-EnrollTokenState {
+    # Spec 3.2: order revoked -> used -> expired -> enroll-only -> active.
+    param($Record, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    if ($null -ne (ConvertTo-UtcDateTimeOffset $Record["revokedAt"])) { return "revoked" }
+    if ($null -ne (ConvertTo-UtcDateTimeOffset $Record["usedAt"])) { return "used" }
+    $enrollExp = ConvertTo-UtcDateTimeOffset $Record["enrollExpiresAt"]
+    $dlExp = ConvertTo-UtcDateTimeOffset $Record["expiresAt"]
+    if ($null -eq $enrollExp -or $Now -ge $enrollExp) { return "expired" }
+    if ($null -eq $dlExp -or $Now -ge $dlExp) { return "enroll-only" }
+    return "active"
+}
+
+function Find-EnrollTokenRecord {
+    # Constant-time comparison of sha256(candidate) with every stored hash (Test-TokenEqual). $null when not found.
+    param([System.Collections.Generic.List[object]]$Tokens, [string]$Plain)
+    if ([string]::IsNullOrEmpty($Plain) -or $Plain -notmatch $EnrollTokenPattern) { return $null }
+    $hash = Get-EnrollTokenHash -Plain $Plain
+    $found = $null
+    foreach ($t in $Tokens) {
+        if ((Test-TokenEqual -Candidate $hash -Expected ([string]$t["sha256"])) -and $null -eq $found) { $found = $t }
+    }
+    return $found
+}
+
+function Resolve-EnrollToken {
+    # Spec 3.2: Purpose "download" accepts active only; "enroll" accepts active and enroll-only.
+    # Returns @{ Ok; Status; Code; Message; Record; Tokens; State }.
+    param([string]$Plain, [ValidateSet("download", "enroll")][string]$Purpose)
+    $tokens = Read-EnrollTokenStore
+    $rec = Find-EnrollTokenRecord -Tokens $tokens -Plain ([string]$Plain).Trim()
+    if ($null -eq $rec) {
+        return @{ Ok = $false; Status = 401; Code = "token_invalid"; Message = "登録トークンが無いか、正しくありません"; Record = $null; Tokens = $tokens; State = "" }
+    }
+    $st = Get-EnrollTokenState -Record $rec
+    switch ($st) {
+        "revoked" { return @{ Ok = $false; Status = 403; Code = "token_revoked"; Message = "登録トークンは失効しています"; Record = $rec; Tokens = $tokens; State = $st } }
+        "used" { return @{ Ok = $false; Status = 403; Code = "token_used"; Message = "登録トークンは使用済みです"; Record = $rec; Tokens = $tokens; State = $st } }
+        "expired" { return @{ Ok = $false; Status = 403; Code = "token_expired"; Message = "登録トークンの期限が切れています"; Record = $rec; Tokens = $tokens; State = $st } }
+        "enroll-only" {
+            if ($Purpose -eq "download") {
+                return @{ Ok = $false; Status = 403; Code = "token_expired"; Message = "ダウンロードの期限（発行から 30 分）が切れています。ダッシュボードで発行し直してください"; Record = $rec; Tokens = $tokens; State = $st }
+            }
+        }
+    }
+    return @{ Ok = $true; Status = 200; Code = ""; Message = ""; Record = $rec; Tokens = $tokens; State = $st }
+}
+
+function Get-ActiveEnrollTokenCount {
+    # Spec 3.1: "valid" = unused, not revoked, within the enroll deadline (active or enroll-only).
+    param([System.Collections.Generic.List[object]]$Tokens)
+    $n = 0
+    $now = [DateTimeOffset]::UtcNow
+    foreach ($t in $Tokens) {
+        $st = Get-EnrollTokenState -Record $t -Now $now
+        if ($st -eq "active" -or $st -eq "enroll-only") { $n++ }
+    }
+    return $n
+}
+
+function Get-HubCommandBases {
+    # Spec 3.9 (m-14): LAN base only when the hub has a non-loopback lan; Tailscale base when it has tailscale / tailscaleIp.
+    param($HubResult)
+    $lanBase = $null
+    $tsBase = $null
+    $hub = $HubResult.Hub
+    if ($null -ne $hub) {
+        $lan = ([string]$hub.LanIp).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($lan)) {
+            $ip = $null
+            $isLoop = ($lan -ieq "localhost")
+            if ([System.Net.IPAddress]::TryParse($lan, [ref]$ip)) { $isLoop = $isLoop -or [System.Net.IPAddress]::IsLoopback($ip) }
+            if (-not $isLoop) {
+                $lanBase = "http://" + (ConvertTo-HostHeaderName $lan) + ":$Port"
+            }
+        }
+        $tsName = ([string]$hub.TailscaleHost).Trim()
+        $tsIp = ([string]$hub.TailscaleIp).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($tsName)) {
+            $tsBase = "http://" + (ConvertTo-HostHeaderName $tsName) + ":$Port"
+        } elseif (-not [string]::IsNullOrWhiteSpace($tsIp)) {
+            $tsBase = "http://" + (ConvertTo-HostHeaderName $tsIp) + ":$Port"
+        }
+    }
+    return @{ Lan = $lanBase; Tailscale = $tsBase }
+}
+
+function New-BootstrapCommandSet {
+    param([string]$Base, [string]$Plain)
+    if ([string]::IsNullOrWhiteSpace($Base)) { return $null }
+    return [ordered]@{
+        windows = "irm `"$Base/download/setup-windows.ps1?t=$Plain`" | iex"
+        linux = "curl -fsSL `"$Base/download/setup-linux.sh?t=$Plain`" | bash"
+    }
+}
+
+function Test-HostIdExists {
+    param($HostsMap, [string]$HostId)
+    if ([string]::IsNullOrWhiteSpace($HostId) -or $null -eq $HostsMap) { return $false }
+    foreach ($k in @($HostsMap.Keys)) {
+        if ([string]::Equals([string]$k, $HostId, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
 function Remove-HostMessageToken {
     # Spec 1.5: drop the removed host's message token (state/msg-tokens.json, format of messaging.md 5.6) when the file exists.
     param([Parameter(Mandatory = $true)][string]$HostId)
@@ -443,12 +709,37 @@ function Save-PendingHostsList {
         pending = @($clean.ToArray())
     }
     $json = ConvertTo-Json -InputObject $rootObj -Depth 8
-    $tmpPath = Join-Path $StateDir (".pending-hosts-" + [guid]::NewGuid().ToString("N") + ".tmp")
-    [System.IO.File]::WriteAllText($tmpPath, $json + "`r`n", $Utf8NoBom)
-    if (Test-Path -LiteralPath $PendingHostsFile -PathType Leaf) {
-        Remove-Item -LiteralPath $PendingHostsFile -Force
+    # Spec 3.1 (m-10): temp file in the same folder, then File.Replace / File.Move.
+    Save-TextFileAtomic -Path $PendingHostsFile -Text ($json + "`r`n") -TempPrefix ".pending-hosts-"
+}
+
+function Save-TextFileAtomic {
+    # Spec 3.1 (m-10): write to a temp file in the same folder, then [IO.File]::Replace (existing) or [IO.File]::Move (new).
+    # Full atomicity across a power loss is not guaranteed.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Text,
+        [string]$TempPrefix = ".tmp-"
+    )
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
-    Move-Item -LiteralPath $tmpPath -Destination $PendingHostsFile -Force
+    $tmpPath = Join-Path $dir ($TempPrefix + [guid]::NewGuid().ToString("N") + ".tmp")
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $Text, $Utf8NoBom)
+        if ([System.IO.File]::Exists($Path)) {
+            # [NullString]::Value: a plain $null would be passed to .NET as "" and fail (no backup file wanted).
+            [System.IO.File]::Replace($tmpPath, $Path, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmpPath, $Path)
+        }
+    } catch {
+        if ([System.IO.File]::Exists($tmpPath)) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
 }
 
 function Get-PendingHostsForResponse {
@@ -474,6 +765,13 @@ function Get-PendingHostsForResponse {
             hasPubKey = $hasKey
             sourceIp = [string](Get-PropVal -Obj $it -Name "sourceIp" -Default "")
             receivedAt = [string](Get-PropVal -Obj $it -Name "receivedAt" -Default "")
+            # Spec 3.7 / 3.8 / 3.10 (M-4): data for the approval card (fingerprints are not secret).
+            tokenId = [string](Get-PropVal -Obj $it -Name "tokenId" -Default "")
+            fingerprint = [string](Get-PropVal -Obj $it -Name "fingerprint" -Default "")
+            duplicateOf = @(Get-PropVal -Obj $it -Name "duplicateOf" -Default @())
+            requestedHostId = [string](Get-PropVal -Obj $it -Name "requestedHostId" -Default "")
+            updateOf = Get-PropVal -Obj $it -Name "updateOf" -Default $null
+            existingFingerprint = Get-PropVal -Obj $it -Name "existingFingerprint" -Default $null
         })
     }
     return $out.ToArray()
@@ -496,7 +794,8 @@ function Test-SetupZipStale {
             }
         }
     }
-    foreach ($sub in @("config", "setup", "lib", "runner", "tests", "docs")) {
+    # Spec 3.6: watch pc.*, lib/runner/setup, docs/*SKILL.md, config/hosts.json and the hub key (not tests/ or docs/ as a whole).
+    foreach ($sub in @("setup", "lib", "runner")) {
         $subPath = Join-Path $BridgeRoot $sub
         if (-not (Test-Path -LiteralPath $subPath -PathType Container)) { continue }
         $files = @(Get-ChildItem -LiteralPath $subPath -File -Recurse -ErrorAction SilentlyContinue)
@@ -504,6 +803,14 @@ function Test-SetupZipStale {
             if ($f.LastWriteTimeUtc -gt $zipTime) {
                 return $true
             }
+        }
+    }
+    foreach ($f in @(Get-SetupZipSkillDocs)) {
+        if ($f.LastWriteTimeUtc -gt $zipTime) { return $true }
+    }
+    if (Test-Path -LiteralPath $HostsFile -PathType Leaf) {
+        if ((Get-Item -LiteralPath $HostsFile).LastWriteTimeUtc -gt $zipTime) {
+            return $true
         }
     }
     if (Test-Path -LiteralPath $HubPubKeyFile -PathType Leaf) {
@@ -531,8 +838,6 @@ function Get-NetworkInfo {
         TailscaleHost = $tsHost
         LanUrl = "http://${lanIp}:${Port}/"
         TailscaleUrl = "http://${tsHost}:${Port}/"
-        WindowsSetupCmd = "irm http://${lanIp}:${Port}/download/setup-windows.ps1 | iex"
-        LinuxSetupCmd = "curl -fsSL http://${lanIp}:${Port}/download/setup-linux.sh | bash"
     }
 }
 
@@ -759,6 +1064,8 @@ $script:RouteMethods = @{
     "/api/hosts/rustdesk-password/reveal" = @("POST")
     "/api/hosts/ssh" = @("POST")
     "/api/runs/start" = @("POST")
+    "/api/enroll-tokens" = @("GET", "POST")
+    "/api/enroll-tokens/revoke" = @("POST")
 }
 
 function Get-RouteAllowedMethods {
@@ -1175,48 +1482,136 @@ function Get-FileSha256Hex {
     }
 }
 
+function Get-BytesSha256Hex {
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes) { $Bytes = [byte[]]@() }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($Bytes)
+        return (($hashBytes | ForEach-Object { $_.ToString("x2") }) -join "")
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-SetupZipSkillDocs {
+    # Spec 3.6: only the skill document(s) docs/*SKILL.md (case-insensitive, e.g. docs/agent-skill.md) go into the zip.
+    $docsDir = Join-Path $BridgeRoot "docs"
+    if (-not (Test-Path -LiteralPath $docsDir -PathType Container)) { return @() }
+    return @(Get-ChildItem -LiteralPath $docsDir -File -Filter "*SKILL.md" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "*skill.md" })
+}
+
+function Test-SetupZipExcludedName {
+    # Spec 3.6: never ship logs, git metadata or token files even if they sit inside an included folder.
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $true }
+    if ($Name -like ".git*") { return $true }
+    if ($Name -like "*.log") { return $true }
+    if ($Name -like "*.tmp") { return $true }
+    if ($Name -ieq "token.txt") { return $true }
+    return $false
+}
+
+function New-HubHostJsonText {
+    # Spec 3.6: config/hub-host.json = the hub entry only, without MAC / engines. '' when the hub is not resolvable.
+    $cfg = Read-HostsConfig
+    $hubRes = Get-ServerHubHost -Config $cfg -UseConfig
+    $hubId = [string]$hubRes.HubId
+    $hub = $hubRes.Hub
+    if ([string]::IsNullOrWhiteSpace($hubId) -or $null -eq $hub) { return "" }
+    $sshPort = 22
+    try { if ([int]$hub.SshPort -gt 0) { $sshPort = [int]$hub.SshPort } } catch { }
+    $plat = ([string]$hub.Platform).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($plat)) { $plat = "windows" }
+    $obj = [ordered]@{
+        version = 1
+        id = $hubId
+        host = [ordered]@{
+            hostname = [string]$hub.Hostname
+            user = [string]$hub.User
+            lan = [string]$hub.LanIp
+            tailscale = [string]$hub.TailscaleHost
+            tailscaleIp = [string]$hub.TailscaleIp
+            sshPort = $sshPort
+            platform = $plat
+            role = "hub"
+            dashboardPort = $Port
+        }
+    }
+    return (ConvertTo-Json -InputObject $obj -Depth 6)
+}
+
 function Build-SetupZip {
+    # Spec 3.6: state/dist/meshdeck-setup.zip, root-relative entries (no bridge/ prefix), temp file -> replace.
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     if (-not (Test-Path -LiteralPath $OutgoingDir)) {
         New-Item -ItemType Directory -Path $OutgoingDir -Force | Out-Null
     }
-    $tmpZip = Join-Path $OutgoingDir (".bridge-setup-" + [guid]::NewGuid().ToString("N") + ".tmp")
+    $tmpZip = Join-Path $OutgoingDir (".meshdeck-setup-" + [guid]::NewGuid().ToString("N") + ".tmp")
     $fs = [System.IO.File]::Open($tmpZip, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
     $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
     $addedEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $manifestFiles = New-Object System.Collections.Generic.List[object]
+    $bridgeFull = [System.IO.Path]::GetFullPath($BridgeRoot)
+    if (-not $bridgeFull.EndsWith("\")) { $bridgeFull += "\" }
+    $hubIdForManifest = ""
     try {
-        foreach ($topFile in @("pc.cmd", "pc.ps1", "pc.sh")) {
-            $full = Join-Path $BridgeRoot $topFile
-            $entryName = $topFile
-            if ((Test-Path -LiteralPath $full -PathType Leaf) -and $addedEntries.Add($entryName)) {
-                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $full, $entryName)
+        $addFile = {
+            param([string]$FullPath, [string]$EntryName)
+            if (-not (Test-Path -LiteralPath $FullPath -PathType Leaf)) { return }
+            if (-not $addedEntries.Add($EntryName)) { return }
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $FullPath, $EntryName)
+            $manifestFiles.Add([ordered]@{ path = $EntryName; sha256 = (Get-FileSha256Hex -Path $FullPath) })
+        }
+        $addBytes = {
+            param([byte[]]$Bytes, [string]$EntryName, [bool]$InManifest)
+            if (-not $addedEntries.Add($EntryName)) { return }
+            $entry = $zip.CreateEntry($EntryName)
+            $es = $entry.Open()
+            try { $es.Write($Bytes, 0, $Bytes.Length) } finally { $es.Dispose() }
+            if ($InManifest) {
+                $manifestFiles.Add([ordered]@{ path = $EntryName; sha256 = (Get-BytesSha256Hex -Bytes $Bytes) })
             }
         }
-        $installSh = Join-Path (Join-Path $BridgeRoot "setup") "install-bridge.sh"
-        $installShEntry = "setup/install-bridge.sh"
-        if ((Test-Path -LiteralPath $installSh -PathType Leaf) -and $addedEntries.Add($installShEntry)) {
-            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $installSh, $installShEntry)
+
+        foreach ($topFile in @("pc.cmd", "pc.ps1", "pc.sh")) {
+            & $addFile (Join-Path $BridgeRoot $topFile) $topFile
         }
-        $includeDirs = @("config", "setup", "lib", "runner", "tests", "docs")
-        $bridgeFull = [System.IO.Path]::GetFullPath($BridgeRoot)
-        if (-not $bridgeFull.EndsWith("\")) { $bridgeFull += "\" }
-        foreach ($sub in $includeDirs) {
+        foreach ($sub in @("lib", "runner", "setup")) {
             $subPath = Join-Path $BridgeRoot $sub
             if (-not (Test-Path -LiteralPath $subPath -PathType Container)) { continue }
-            $files = @(Get-ChildItem -LiteralPath $subPath -File -Recurse -ErrorAction SilentlyContinue)
+            $files = @(Get-ChildItem -LiteralPath $subPath -File -Recurse -ErrorAction SilentlyContinue | Sort-Object -Property FullName)
             foreach ($f in $files) {
+                if (Test-SetupZipExcludedName -Name $f.Name) { continue }
                 $rel = $f.FullName.Substring($bridgeFull.Length).Replace('\', '/')
-                $entryName = $rel
-                if ($addedEntries.Add($entryName)) {
-                    [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $entryName)
-                }
+                if ($rel.Split('/') | Where-Object { $_ -like ".git*" }) { continue }
+                & $addFile $f.FullName $rel
             }
         }
-        # Spec 2.5: the hub public key is distributed as hub.pub.
-        if ((Test-Path -LiteralPath $HubPubKeyFile -PathType Leaf) -and $addedEntries.Add("hub.pub")) {
-            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $HubPubKeyFile, "hub.pub")
+        foreach ($f in @(Get-SetupZipSkillDocs)) {
+            & $addFile $f.FullName ("docs/" + $f.Name)
         }
+
+        $hubHostText = New-HubHostJsonText
+        if (-not [string]::IsNullOrWhiteSpace($hubHostText)) {
+            & $addBytes ($Utf8NoBom.GetBytes($hubHostText + "`n")) "config/hub-host.json" $true
+            try { $hubIdForManifest = [string](($hubHostText | ConvertFrom-Json).id) } catch { }
+        } else {
+            Write-DashboardLog "WARN: hub is not configured; setup zip is built without config/hub-host.json"
+        }
+        # Spec 2.5: the hub public key is distributed as hub.pub.
+        & $addFile $HubPubKeyFile "hub.pub"
+
+        $manifest = [ordered]@{
+            version = 1
+            builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            hubId = $hubIdForManifest
+            files = @($manifestFiles.ToArray())
+        }
+        $manifestText = ConvertTo-Json -InputObject $manifest -Depth 6
+        & $addBytes ($Utf8NoBom.GetBytes($manifestText + "`n")) "MANIFEST.json" $false
     } catch {
         $zip.Dispose()
         $fs.Dispose()
@@ -1227,11 +1622,17 @@ function Build-SetupZip {
     }
     $zip.Dispose()
     $fs.Dispose()
-    if (Test-Path -LiteralPath $SetupZipFile) {
-        Remove-Item -LiteralPath $SetupZipFile -Force
+    try {
+        if ([System.IO.File]::Exists($SetupZipFile)) {
+            [System.IO.File]::Replace($tmpZip, $SetupZipFile, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmpZip, $SetupZipFile)
+        }
+    } catch {
+        Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
+        throw
     }
-    Move-Item -LiteralPath $tmpZip -Destination $SetupZipFile -Force
-    Write-DashboardLog "Auto-built setup zip at $SetupZipFile"
+    Write-DashboardLog "Built setup zip at $SetupZipFile ($($manifestFiles.Count) files)"
 }
 
 function Read-RustDeskPasswordMap {
@@ -1470,19 +1871,23 @@ function Get-SanitizedServerUrl {
     return "http://$FallbackHostPort"
 }
 
+function ConvertTo-PsSingleQuoted {
+    param([string]$Value)
+    return "'" + ([string]$Value).Replace("'", "''") + "'"
+}
+
 function New-WindowsBootstrapScript {
+    # Spec 3.4 (M-6, M-7): token-bound bootstrap. All embedded values are validated before they get here.
     param(
-        [string]$ServerUrl,
-        [string]$Role = "old",
+        [Parameter(Mandatory = $true)][string]$ServerUrl,
+        [Parameter(Mandatory = $true)][string]$EnrollToken,
+        [Parameter(Mandatory = $true)][string]$ZipSha256,
+        [Parameter(Mandatory = $true)][string]$HubFingerprint,
         [string]$HostId = ""
     )
     $safeUrl = $ServerUrl.TrimEnd('/')
-    $safeRole = if ($Role -eq "new") { "new" } else { "old" }
     $safeHost = ""
-    if (-not [string]::IsNullOrWhiteSpace($HostId) -and $HostId -match $HostIdPattern) {
-        $safeHost = $HostId
-    }
-    $displayLabel = if (-not [string]::IsNullOrEmpty($safeHost)) { $safeHost } elseif ($safeRole -eq "new") { "hub" } else { "this PC" }
+    if (-not [string]::IsNullOrWhiteSpace($HostId) -and $HostId -match $NewHostIdPattern) { $safeHost = $HostId }
     $lines = @(
         '$ErrorActionPreference = "Stop"',
         '',
@@ -1497,143 +1902,251 @@ function New-WindowsBootstrapScript {
         '    exit 1',
         '}',
         '',
-        ('$serverUrl = "{0}"' -f $safeUrl),
-        ('$bridgeRole = "{0}"' -f $safeRole),
-        ('$targetHostId = "{0}"' -f $safeHost),
-        ('$displayLabel = "{0}"' -f $displayLabel),
-        '$zipUrl = "$serverUrl/download/bridge-setup.zip"',
-        '$zipPath = Join-Path $env:TEMP "bridge-setup.zip"',
-        '$destRoot = Join-Path $env:USERPROFILE "Documents\PCsetup"',
+        ('$serverUrl = {0}' -f (ConvertTo-PsSingleQuoted $safeUrl)),
+        ('$enrollToken = {0}' -f (ConvertTo-PsSingleQuoted $EnrollToken)),
+        ('$zipSha256 = {0}' -f (ConvertTo-PsSingleQuoted $ZipSha256.ToLowerInvariant())),
+        ('$hubPubFingerprint = {0}' -f (ConvertTo-PsSingleQuoted $HubFingerprint)),
+        ('$targetHostId = {0}' -f (ConvertTo-PsSingleQuoted $safeHost)),
+        '$destRoot = Join-Path $env:USERPROFILE "meshdeck"',
         '',
-        'Write-Host "==> Downloading bridge setup package from $zipUrl" -ForegroundColor Cyan',
-        'Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing',
+        'function Get-NormalizedFullPath {',
+        '    param([string]$PathText)',
+        '    return ([System.IO.Path]::GetFullPath($PathText)).TrimEnd([char]92).ToLowerInvariant()',
+        '}',
+        '',
+        '# Spec 3.4-9 / 6.1 (M-6): refuse to extract when the destination overlaps the legacy repository.',
+        '# MIGRATION(legacy-root): legacy Windows roots, remove once every peer has migrated.',
+        '$legacyRoots = @((Join-Path $env:USERPROFILE "Documents\PCsetup"), (Join-Path $env:USERPROFILE "Documents\PCsetup\bridge"))',
+        '$destNorm = Get-NormalizedFullPath $destRoot',
+        'foreach ($legacy in $legacyRoots) {',
+        '    $legNorm = Get-NormalizedFullPath $legacy',
+        '    if ($destNorm -eq $legNorm -or $destNorm.StartsWith($legNorm + "\") -or $legNorm.StartsWith($destNorm + "\")) {',
+        '        Write-Host "ERROR: destination overlaps the legacy repository ($legacy)" -ForegroundColor Red',
+        '        exit 1',
+        '    }',
+        '}',
+        '',
+        'function ConvertTo-BootstrapHostId {',
+        '    # Spec 2.3: lower-case, [^a-z0-9-] -> "-", squeeze "-", trim "-", 32 chars, fallback host-<6 hex>.',
+        '    param([string]$Name)',
+        '    $s = ([string]$Name).ToLowerInvariant() -replace "[^a-z0-9-]", "-"',
+        '    $s = ($s -replace "-{2,}", "-").Trim("-")',
+        '    if ($s.Length -gt 32) { $s = $s.Substring(0, 32).TrimEnd("-") }',
+        '    if ($s.Length -lt 2) { $s = "host-" + ([guid]::NewGuid().ToString("N").Substring(0, 6)) }',
+        '    return $s',
+        '}',
+        '',
+        'function Get-KeyFingerprint {',
+        '    param([string]$KeyPath)',
+        '    $kg = Get-Command ssh-keygen -ErrorAction SilentlyContinue',
+        '    if ($null -eq $kg) { return "" }',
+        '    $out = & $kg.Source -l -E sha256 -f $KeyPath 2>$null | Out-String',
+        '    if ($out -match "(SHA256:[A-Za-z0-9+/=]+)") { return $Matches[1] }',
+        '    return ""',
+        '}',
+        '',
+        '$zipPath = Join-Path $env:TEMP ("meshdeck-setup-" + [guid]::NewGuid().ToString("N") + ".zip")',
+        '$zipUrl = "$serverUrl/download/bridge-setup.zip?t=$enrollToken"',
+        'Write-Host "==> Downloading MeshDeck setup package from $serverUrl/download/bridge-setup.zip" -ForegroundColor Cyan',
+        'try {',
+        '    Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing',
+        '} catch {',
+        '    Write-Host "ERROR: failed to download the setup package ($($_.Exception.Message)). Re-issue the command from the dashboard." -ForegroundColor Red',
+        '    exit 1',
+        '}',
+        '',
+        '$actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()',
+        'if ($actualSha -ne $zipSha256) {',
+        '    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue',
+        '    Write-Host "ERROR: setup package hash mismatch (expected $zipSha256, got $actualSha). Re-issue the command from the dashboard." -ForegroundColor Red',
+        '    exit 1',
+        '}',
         '',
         'Write-Host "==> Extracting to $destRoot" -ForegroundColor Cyan',
         'if (-not (Test-Path -LiteralPath $destRoot)) {',
         '    New-Item -ItemType Directory -Path $destRoot -Force | Out-Null',
         '}',
         'Expand-Archive -LiteralPath $zipPath -DestinationPath $destRoot -Force',
+        'Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue',
         '',
+        '$hubPub = Join-Path $destRoot "hub.pub"',
+        'if (-not (Test-Path -LiteralPath $hubPub)) {',
+        '    Write-Host "ERROR: hub.pub not found in the setup package." -ForegroundColor Red',
+        '    exit 1',
+        '}',
+        '$actualFpr = Get-KeyFingerprint $hubPub',
+        'if ([string]::IsNullOrWhiteSpace($actualFpr)) {',
+        '    Write-Host "ERROR: could not compute the hub key fingerprint (ssh-keygen not found). Install the OpenSSH Client and retry." -ForegroundColor Red',
+        '    exit 1',
+        '}',
+        'if ($actualFpr -cne $hubPubFingerprint) {',
+        '    Write-Host "ERROR: hub key fingerprint mismatch (expected $hubPubFingerprint, got $actualFpr)." -ForegroundColor Red',
+        '    exit 1',
+        '}',
+        '',
+        '# Spec 3.4-5 (M-7): explicit confirmation; anything but y/yes cancels before installing or enrolling.',
+        'Write-Host ""',
+        'Write-Host "Hub SSH key fingerprint: $actualFpr   (verify it matches the dashboard)" -ForegroundColor Yellow',
+        '$answer = Read-Host "Register this key to authorized_keys? [y/N]"',
+        '$answerNorm = ([string]$answer).Trim().ToLowerInvariant()',
+        'if ($answerNorm -ne "y" -and $answerNorm -ne "yes") {',
+        '    Write-Host "Registration cancelled. Nothing was installed."',
+        '    exit 1',
+        '}',
+        '',
+        '$hostId = $targetHostId',
+        'if ([string]::IsNullOrWhiteSpace($hostId)) { $hostId = ConvertTo-BootstrapHostId $env:COMPUTERNAME }',
         '$installScript = Join-Path $destRoot "setup\Install-Bridge.ps1"',
         '$registerScript = Join-Path $destRoot "setup\Register-PeerKey.ps1"',
-        '$newPubKey = Join-Path $destRoot "hub.pub"',
-        '',
         'if (-not (Test-Path -LiteralPath $installScript)) {',
         '    Write-Host "ERROR: Install-Bridge.ps1 not found at $installScript" -ForegroundColor Red',
         '    exit 1',
         '}',
         '',
-        'Write-Host "==> Running Install-Bridge.ps1 -Role $bridgeRole" -ForegroundColor Cyan',
-        '& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript -Role $bridgeRole',
+        'Write-Host "==> Running Install-Bridge.ps1 -HostId $hostId" -ForegroundColor Cyan',
+        '& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript -HostId $hostId',
         'if ($LASTEXITCODE -ne 0) {',
-        '    Write-Host "WARNING: Install-Bridge.ps1 exited with code $LASTEXITCODE" -ForegroundColor Yellow',
+        '    Write-Host "ERROR: Install-Bridge.ps1 exited with code $LASTEXITCODE" -ForegroundColor Red',
+        '    exit 1',
         '}',
         '',
-        'if ($bridgeRole -ne "new" -and (Test-Path -LiteralPath $newPubKey)) {',
-        '    Write-Host "==> Registering hub public key on $displayLabel" -ForegroundColor Cyan',
-        '    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $registerScript -Role $bridgeRole -PeerPubKeyPath $newPubKey',
-        '    if ($LASTEXITCODE -ne 0) {',
-        '        Write-Host "WARNING: Register-PeerKey.ps1 exited with code $LASTEXITCODE" -ForegroundColor Yellow',
-        '    }',
+        'Write-Host "==> Registering the hub public key (Register-PeerKey.ps1 -HostId $hostId)" -ForegroundColor Cyan',
+        '& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $registerScript -HostId $hostId -PeerPubKeyPath $hubPub',
+        'if ($LASTEXITCODE -ne 0) {',
+        '    Write-Host "ERROR: Register-PeerKey.ps1 exited with code $LASTEXITCODE" -ForegroundColor Red',
+        '    exit 1',
         '}',
         '',
         '$localPubPath = Join-Path (Join-Path $env:USERPROFILE ".ssh") "id_ed25519_bridge.pub"',
-        '$localPubKey = ""',
-        'Write-Host ""',
-        'if (Test-Path -LiteralPath $localPubPath) {',
-        '    $localPubKey = ([System.IO.File]::ReadAllText($localPubPath, [System.Text.Encoding]::UTF8)).Trim()',
-        '    Write-Host "=== PEER PUBLIC KEY ($displayLabel) ===" -ForegroundColor Green',
-        '    Write-Host $localPubKey',
-        '    Write-Host "=====================================" -ForegroundColor Green',
-        '    try {',
-        '        if (Get-Command Set-Clipboard -ErrorAction SilentlyContinue) {',
-        '            Set-Clipboard -Value $localPubKey',
-        '            Write-Host "(Copied public key to clipboard)" -ForegroundColor Gray',
-        '        }',
-        '    } catch { }',
-        '} else {',
-        '    Write-Host "WARNING: Bridge public key not found at $localPubPath" -ForegroundColor Yellow',
+        'if (-not (Test-Path -LiteralPath $localPubPath)) {',
+        '    Write-Host "ERROR: this PC''s public key was not found at $localPubPath" -ForegroundColor Red',
+        '    exit 1',
         '}',
+        '$localPubKey = ([System.IO.File]::ReadAllText($localPubPath, [System.Text.Encoding]::UTF8)).Trim()',
         '',
+        '$enrollLan = ""',
+        '$enrollMac = ""',
         'try {',
-        '    $enrollLan = ""',
-        '    $enrollMac = ""',
-        '    try {',
-        '        $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Sort-Object -Property RouteMetric, InterfaceMetric | Select-Object -First 1',
-        '        if ($null -ne $route) {',
-        '            $ipObj = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | Select-Object -First 1',
-        '            if ($null -ne $ipObj) { $enrollLan = [string]$ipObj.IPAddress }',
-        '            $nic = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1',
-        '            if ($null -ne $nic -and $nic.MacAddress) { $enrollMac = ([string]$nic.MacAddress).Replace("-", ":") }',
-        '        }',
-        '    } catch { }',
-        '    $enrollTs = ""',
-        '    try {',
-        '        if (Get-Command tailscale -ErrorAction SilentlyContinue) {',
-        '            $tsJson = & tailscale status --json 2>$null | Out-String',
-        '            if (-not [string]::IsNullOrWhiteSpace($tsJson)) {',
-        '                $tsObj = $tsJson | ConvertFrom-Json',
-        '                if ($tsObj -and $tsObj.Self -and $tsObj.Self.DNSName) {',
-        '                    $enrollTs = ([string]$tsObj.Self.DNSName).TrimEnd(".").Split(".")[0]',
-        '                } elseif ($tsObj -and $tsObj.Self -and $tsObj.Self.HostName) {',
-        '                    $enrollTs = [string]$tsObj.Self.HostName',
-        '                }',
+        '    $route = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Sort-Object -Property RouteMetric, InterfaceMetric | Select-Object -First 1',
+        '    if ($null -ne $route) {',
+        '        $ipObj = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | Select-Object -First 1',
+        '        if ($null -ne $ipObj) { $enrollLan = [string]$ipObj.IPAddress }',
+        '        $nic = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1',
+        '        if ($null -ne $nic -and $nic.MacAddress) { $enrollMac = ([string]$nic.MacAddress).Replace("-", ":") }',
+        '    }',
+        '} catch { }',
+        '$enrollTs = ""',
+        'try {',
+        '    if (Get-Command tailscale -ErrorAction SilentlyContinue) {',
+        '        $tsJson = & tailscale status --json 2>$null | Out-String',
+        '        if (-not [string]::IsNullOrWhiteSpace($tsJson)) {',
+        '            $tsObj = $tsJson | ConvertFrom-Json',
+        '            if ($tsObj -and $tsObj.Self -and $tsObj.Self.DNSName) {',
+        '                # Spec 3.7 (m-9): only the first label of Self.DNSName.',
+        '                $enrollTs = ([string]$tsObj.Self.DNSName).TrimEnd(".").Split(".")[0]',
         '            }',
         '        }',
-        '    } catch { }',
-        '    $enrollOs = "Windows"',
-        '    try {',
-        '        $osInfo = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue',
-        '        if ($osInfo -and $osInfo.Caption) { $enrollOs = ([string]$osInfo.Caption).Trim() }',
-        '    } catch { }',
-        '    $enrollBody = @{',
-        '        platform = "windows"',
-        '        hostname = [string]$env:COMPUTERNAME',
-        '        user = [string]$env:USERNAME',
-        '        lan = $enrollLan',
-        '        tailscale = $enrollTs',
-        '        mac = $enrollMac',
-        '        os = $enrollOs',
-        '        publicKey = $localPubKey',
         '    }',
-        '    $enrollJson = $enrollBody | ConvertTo-Json -Compress',
-        '    Write-Host "==> Sending auto-enrollment to $serverUrl/api/enroll" -ForegroundColor Cyan',
-        '    $enrollRes = Invoke-RestMethod -Method Post -Uri "$serverUrl/api/enroll" -ContentType "application/json; charset=utf-8" -Body $enrollJson -TimeoutSec 10',
-        '    if ($enrollRes -and $enrollRes.ok) {',
-        '        Write-Host "Auto-enrollment sent! Open $serverUrl/ and approve this host." -ForegroundColor Green',
-        '    }',
-        '} catch {',
-        '    Write-Host "WARNING: Auto-enrollment failed ($($_.Exception.Message)). You can register manually at $serverUrl/" -ForegroundColor Yellow',
+        '} catch { }',
+        '$enrollOs = "Windows"',
+        'try {',
+        '    $osInfo = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue',
+        '    if ($osInfo -and $osInfo.Caption) { $enrollOs = ([string]$osInfo.Caption).Trim() }',
+        '} catch { }',
+        'if ($enrollOs.Length -gt 64) { $enrollOs = $enrollOs.Substring(0, 64) }',
+        '$enrollBody = [ordered]@{',
+        '    platform = "windows"',
+        '    hostId = $hostId',
+        '    hostname = [string]$env:COMPUTERNAME',
+        '    user = [string]$env:USERNAME',
+        '    lan = $enrollLan',
+        '    tailscale = $enrollTs',
+        '    mac = $enrollMac',
+        '    os = $enrollOs',
+        '    publicKey = $localPubKey',
         '}',
+        '$enrollJson = $enrollBody | ConvertTo-Json -Compress',
+        'Write-Host "==> Sending enrollment to $serverUrl/api/enroll" -ForegroundColor Cyan',
+        'try {',
+        '    $enrollRes = Invoke-RestMethod -Method Post -Uri "$serverUrl/api/enroll" -Headers @{ "X-MeshDeck-Enroll-Token" = $enrollToken } -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($enrollJson)) -TimeoutSec 15',
+        '} catch {',
+        '    $detail = $_.Exception.Message',
+        '    try { if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $detail = $_.ErrorDetails.Message } } catch { }',
+        '    Write-Host "ERROR: enrollment failed: $detail" -ForegroundColor Red',
+        '    exit 1',
+        '}',
+        '',
+        '$ownFpr = Get-KeyFingerprint $localPubPath',
         'Write-Host ""',
-        'Write-Host "Next step: Open $serverUrl/ in a browser and approve $displayLabel." -ForegroundColor Cyan',
+        'Write-Host "Enrollment sent (pendingId=$($enrollRes.pendingId), suggested ID=$($enrollRes.suggestedId))." -ForegroundColor Green',
+        'Write-Host "This PC''s SSH key fingerprint: $ownFpr" -ForegroundColor Yellow',
+        'Write-Host "Open $serverUrl/ and approve this PC only after checking that the fingerprint on the approval card is the same." -ForegroundColor Cyan',
         ''
     )
     return ($lines -join "`r`n")
 }
 
 function New-LinuxBootstrapScript {
-    param([string]$ServerUrl)
+    # Spec 3.4 (M-6, M-7): token-bound bootstrap for `curl ... | bash` (confirmation is read from /dev/tty).
+    param(
+        [Parameter(Mandatory = $true)][string]$ServerUrl,
+        [Parameter(Mandatory = $true)][string]$EnrollToken,
+        [Parameter(Mandatory = $true)][string]$ZipSha256,
+        [Parameter(Mandatory = $true)][string]$HubFingerprint,
+        [string]$HostId = ""
+    )
     $safeUrl = $ServerUrl.TrimEnd('/')
+    $safeHost = ""
+    if (-not [string]::IsNullOrWhiteSpace($HostId) -and $HostId -match $NewHostIdPattern) { $safeHost = $HostId }
     $lines = @(
         '#!/usr/bin/env bash',
         'set -euo pipefail',
         '',
-        ('SERVER_URL="{0}"' -f $safeUrl),
-        'ZIP_URL="$SERVER_URL/download/bridge-setup.zip"',
-        'ZIP_PATH="/tmp/bridge-setup.zip"',
-        'DEST_ROOT="$HOME/PCsetup"',
+        ("SERVER_URL='{0}'" -f $safeUrl),
+        ("ENROLL_TOKEN='{0}'" -f $EnrollToken),
+        ("ZIP_SHA256='{0}'" -f $ZipSha256.ToLowerInvariant()),
+        ("HUB_FPR='{0}'" -f $HubFingerprint),
+        ("TARGET_HOST_ID='{0}'" -f $safeHost),
+        'DEST_ROOT="$HOME/meshdeck"',
         'INSTALL_SH="$DEST_ROOT/setup/install-bridge.sh"',
         'PC_SH="$DEST_ROOT/pc.sh"',
         'HUB_PUBKEY="$DEST_ROOT/hub.pub"',
         '',
-        'echo "==> Downloading bridge setup package from $ZIP_URL"',
+        '# Spec 3.4-9 / 6.1 (M-6): refuse to extract when the destination overlaps the legacy repository.',
+        '# MIGRATION(legacy-root): legacy Linux roots, remove once every peer has migrated.',
+        'dest_norm="${DEST_ROOT%/}"',
+        'for legacy in "$HOME/PCsetup" "$HOME/PCsetup/bridge"; do',
+        '    leg_norm="${legacy%/}"',
+        '    if [ "$dest_norm" = "$leg_norm" ] || [ "${dest_norm#"$leg_norm"/}" != "$dest_norm" ] || [ "${leg_norm#"$dest_norm"/}" != "$leg_norm" ]; then',
+        '        echo "ERROR: destination overlaps the legacy repository ($legacy)" >&2',
+        '        exit 1',
+        '    fi',
+        'done',
+        '',
+        'ZIP_PATH="$(mktemp /tmp/meshdeck-setup.XXXXXX)"',
+        'trap ''rm -f "$ZIP_PATH"'' EXIT',
+        'ZIP_URL="$SERVER_URL/download/bridge-setup.zip?t=$ENROLL_TOKEN"',
+        'echo "==> Downloading MeshDeck setup package from $SERVER_URL/download/bridge-setup.zip"',
         'if command -v curl >/dev/null 2>&1; then',
         '    curl -fsSL "$ZIP_URL" -o "$ZIP_PATH"',
         'elif command -v wget >/dev/null 2>&1; then',
         '    wget -qO "$ZIP_PATH" "$ZIP_URL"',
         'else',
         '    echo "ERROR: curl or wget is required." >&2',
+        '    exit 1',
+        'fi',
+        '',
+        'if command -v sha256sum >/dev/null 2>&1; then',
+        '    ACTUAL_SHA="$(sha256sum "$ZIP_PATH" | awk ''{print $1}'')"',
+        'elif command -v shasum >/dev/null 2>&1; then',
+        '    ACTUAL_SHA="$(shasum -a 256 "$ZIP_PATH" | awk ''{print $1}'')"',
+        'else',
+        '    echo "ERROR: sha256sum or shasum is required." >&2',
+        '    exit 1',
+        'fi',
+        'ACTUAL_SHA="$(printf ''%s'' "$ACTUAL_SHA" | tr ''[:upper:]'' ''[:lower:]'')"',
+        'if [ "$ACTUAL_SHA" != "$ZIP_SHA256" ]; then',
+        '    echo "ERROR: setup package hash mismatch (expected $ZIP_SHA256, got $ACTUAL_SHA). Re-issue the command from the dashboard." >&2',
         '    exit 1',
         'fi',
         '',
@@ -1644,30 +2157,64 @@ function New-LinuxBootstrapScript {
         'elif command -v python3 >/dev/null 2>&1; then',
         '    python3 -m zipfile -e "$ZIP_PATH" "$DEST_ROOT"',
         'else',
-        '    echo "ERROR: unzip or python3 is required to extract $ZIP_PATH." >&2',
+        '    echo "ERROR: unzip or python3 is required to extract the setup package." >&2',
         '    exit 1',
         'fi',
         '',
-        'if [ -f "$INSTALL_SH" ] && [ -f "$PC_SH" ]; then',
-        '    chmod +x "$INSTALL_SH" "$PC_SH"',
-        'elif [ -f "$INSTALL_SH" ]; then',
-        '    chmod +x "$INSTALL_SH"',
-        'elif [ -f "$PC_SH" ]; then',
-        '    chmod +x "$PC_SH"',
+        'if [ ! -f "$HUB_PUBKEY" ]; then',
+        '    echo "ERROR: hub.pub not found in the setup package." >&2',
+        '    exit 1',
+        'fi',
+        'if ! command -v ssh-keygen >/dev/null 2>&1; then',
+        '    echo "ERROR: ssh-keygen is required to verify the hub key (install openssh-client)." >&2',
+        '    exit 1',
+        'fi',
+        'ACTUAL_FPR="$(ssh-keygen -l -E sha256 -f "$HUB_PUBKEY" | awk ''{print $2}'')"',
+        'if [ "$ACTUAL_FPR" != "$HUB_FPR" ]; then',
+        '    echo "ERROR: hub key fingerprint mismatch (expected $HUB_FPR, got $ACTUAL_FPR)." >&2',
+        '    exit 1',
+        'fi',
+        '',
+        '# Spec 3.4-5 (M-7): stdin is this script under curl|bash, so ask on /dev/tty. No --yes.',
+        'echo ""',
+        'echo "Hub SSH key fingerprint: $ACTUAL_FPR   (verify it matches the dashboard)"',
+        'if ! { exec 3</dev/tty; } 2>/dev/null; then',
+        '    echo "ERROR: cannot read the confirmation from /dev/tty. Run the command in an interactive terminal." >&2',
+        '    exit 1',
+        'fi',
+        'printf ''%s'' "Register this key to authorized_keys? [y/N] " > /dev/tty',
+        'ans=""',
+        'read -r ans <&3 || ans=""',
+        'exec 3<&-',
+        'ans_lc="$(printf ''%s'' "$ans" | tr ''[:upper:]'' ''[:lower:]'' | tr -d ''[:space:]'')"',
+        'if [ "$ans_lc" != "y" ] && [ "$ans_lc" != "yes" ]; then',
+        '    echo "Registration cancelled. Nothing was installed."',
+        '    exit 1',
         'fi',
         '',
         'if [ ! -f "$INSTALL_SH" ]; then',
         '    echo "ERROR: install-bridge.sh not found at $INSTALL_SH" >&2',
         '    exit 1',
         'fi',
+        'chmod +x "$INSTALL_SH"',
+        'if [ -f "$PC_SH" ]; then chmod +x "$PC_SH"; fi',
         '',
+        'set -- --peer-pubkey "$HUB_PUBKEY" --hub-url "$SERVER_URL" --enroll-token "$ENROLL_TOKEN" --no-sleep',
+        'if [ -n "$TARGET_HOST_ID" ]; then',
+        '    set -- --host-id "$TARGET_HOST_ID" "$@"',
+        'fi',
         'echo "==> Running install-bridge.sh"',
-        'bash "$INSTALL_SH" --peer-pubkey "$HUB_PUBKEY" --hub-url "$SERVER_URL" --no-sleep',
+        'bash "$INSTALL_SH" "$@"',
         '',
+        'OWN_PUB="$HOME/.ssh/id_ed25519_bridge.pub"',
         'echo ""',
         'echo "======================================================="',
         'echo "Linux setup finished!"',
-        'echo "Open MeshDeck Dashboard and click 承認して登録 (Approve):"',
+        'if [ -f "$OWN_PUB" ]; then',
+        '    echo "This PC''s SSH key fingerprint: $(ssh-keygen -l -E sha256 -f "$OWN_PUB" | awk ''{print $2}'')"',
+        'fi',
+        'echo "Open the MeshDeck Dashboard and approve this PC only after checking that"',
+        'echo "the fingerprint on the approval card is the same:"',
         'echo "  $SERVER_URL/"',
         'echo "======================================================="',
         ''
@@ -1682,6 +2229,13 @@ switch ([string]$initHub.Status) {
     "legacy" { Write-DashboardLog "WARN: $($initHub.Message)" }
     "none" { Write-DashboardLog "WARN: $($initHub.Message)" }
     "ambiguous" { Write-DashboardLog "WARN: $($initHub.Message)" }
+}
+
+# Spec 3.6 (m-13): rebuild the setup zip once at startup unconditionally (deleted source files cannot be detected by mtime).
+try {
+    Build-SetupZip
+} catch {
+    Write-DashboardLog "WARN: initial setup zip build failed: $($_.Exception.Message)"
 }
 
 $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, $Port)
@@ -1810,8 +2364,6 @@ try {
                     generatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
                     lanUrl = $net.LanUrl
                     tailscaleUrl = $net.TailscaleUrl
-                    windowsSetupCmd = $net.WindowsSetupCmd
-                    linuxSetupCmd = $net.LinuxSetupCmd
                     isLocal = $isLocal
                     authorized = $authorized
                     token = $tokenOut
@@ -1831,11 +2383,22 @@ try {
                 Send-JsonResponse -Stream $stream -StatusCode 200 -Data $payload
             }
             elseif ($method -eq "GET" -and $path -eq "/download/bridge-setup.zip") {
-                if (Test-SetupZipStale) {
+                # Spec 3.6 / 4.5 #5: enrollment token (?t=) or management header. Never rebuilt here (m-13); built only when missing.
+                $zipTokenId = "admin"
+                if (-not $authorized) {
+                    $tokRes = Resolve-EnrollToken -Plain ([string]$query["t"]) -Purpose "download"
+                    if (-not $tokRes.Ok) {
+                        Write-DashboardLog "Rejected bridge-setup.zip download ($($tokRes.Code)) from $remoteIpStr"
+                        Send-JsonResponse -Stream $stream -StatusCode $tokRes.Status -Data (New-ErrorBody -Code $tokRes.Code -Message $tokRes.Message)
+                        continue
+                    }
+                    $zipTokenId = [string]$tokRes.Record["id"]
+                }
+                if (-not (Test-Path -LiteralPath $SetupZipFile -PathType Leaf)) {
                     Build-SetupZip
                 }
                 if (Test-Path -LiteralPath $SetupZipFile -PathType Leaf) {
-                    Write-DashboardLog "Serving bridge-setup.zip to $remoteIpStr"
+                    Write-DashboardLog "Serving bridge-setup.zip (token id=$zipTokenId) to $remoteIpStr"
                     Send-FileResponse -Stream $stream -FilePath $SetupZipFile -ContentType "application/zip" -DownloadName "bridge-setup.zip"
                 } else {
                     Send-JsonResponse -Stream $stream -StatusCode 404 -Data ([ordered]@{ ok = $false; error = "bridge-setup.zip not found" })
@@ -1850,89 +2413,246 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 404 -Data (New-ErrorBody -Code "not_found" -Message "ハブの公開鍵（~/.ssh/id_ed25519_bridge.pub）が見つかりません")
                 }
             }
-            elseif ($method -eq "GET" -and $path -eq "/download/setup-windows.ps1") {
-                $serverUrl = Get-SanitizedServerUrl -Headers $req.Headers -FallbackHostPort "$($net.LanIp):$Port"
-                $qRole = "old"
-                if ($query.ContainsKey("role")) {
-                    $rv = ([string]$query["role"]).Trim().ToLowerInvariant()
-                    if ($rv -eq "new" -or $rv -eq "old") { $qRole = $rv }
+            elseif ($method -eq "GET" -and ($path -eq "/download/setup-windows.ps1" -or $path -eq "/download/setup-linux.sh")) {
+                # Spec 3.3 / 3.4: enrollment token (?t=) required. The token value itself is never logged.
+                $plainTok = ([string]$query["t"]).Trim()
+                $tokRes = Resolve-EnrollToken -Plain $plainTok -Purpose "download"
+                if (-not $tokRes.Ok) {
+                    Write-DashboardLog "Rejected $path ($($tokRes.Code)) from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode $tokRes.Status -Data (New-ErrorBody -Code $tokRes.Code -Message $tokRes.Message)
+                    continue
                 }
-                $qHost = ""
-                if ($query.ContainsKey("host")) {
-                    $hv = ([string]$query["host"]).Trim().ToLowerInvariant()
-                    if ($hv -match $HostIdPattern) { $qHost = $hv }
+                $tokRec = $tokRes.Record
+                $isWinBoot = ($path -eq "/download/setup-windows.ps1")
+                $tokPlatform = [string]$tokRec["platform"]
+                if (($isWinBoot -and $tokPlatform -eq "linux") -or (-not $isWinBoot -and $tokPlatform -eq "windows")) {
+                    Send-JsonResponse -Stream $stream -StatusCode 403 -Data (New-ErrorBody -Code "platform_mismatch" -Message "このトークンは $tokPlatform 用です")
+                    continue
                 }
-                $scriptText = New-WindowsBootstrapScript -ServerUrl $serverUrl -Role $qRole -HostId $qHost
-                $scriptBytes = [System.Text.Encoding]::ASCII.GetBytes($scriptText)
-                Write-DashboardLog "Serving $path (serverUrl=$serverUrl, role=$qRole, host=$qHost) to $remoteIpStr"
-                Send-HttpResponse -Stream $stream -StatusCode 200 -ContentType "text/plain; charset=utf-8" -BodyBytes $scriptBytes
-            }
-            elseif ($method -eq "GET" -and $path -eq "/download/setup-linux.sh") {
+                $hubFpr = Get-HubKeyFingerprint
+                if ([string]::IsNullOrWhiteSpace($hubFpr)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "hub_key_missing" -Message "ハブの公開鍵（~/.ssh/id_ed25519_bridge.pub）が無いか、指紋を計算できません")
+                    continue
+                }
+                # Spec 3.4: rebuild the zip (when stale) before embedding its hash.
+                if (Test-SetupZipStale) {
+                    Build-SetupZip
+                }
+                $zipSha = Get-FileSha256Hex -Path $SetupZipFile
+                if ([string]::IsNullOrWhiteSpace($zipSha)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 500 -Data (New-ErrorBody -Code "setup_zip_missing" -Message "セットアップ zip を作れませんでした")
+                    continue
+                }
                 $serverUrl = Get-SanitizedServerUrl -Headers $req.Headers -FallbackHostPort "$($net.LanIp):$Port"
-                $scriptText = New-LinuxBootstrapScript -ServerUrl $serverUrl
-                $scriptBytes = $Utf8NoBom.GetBytes($scriptText)
-                Write-DashboardLog "Serving /download/setup-linux.sh (serverUrl=$serverUrl) to $remoteIpStr"
+                $bootArgs = @{
+                    ServerUrl = $serverUrl
+                    EnrollToken = $plainTok
+                    ZipSha256 = $zipSha
+                    HubFingerprint = $hubFpr
+                    HostId = [string]$tokRec["hostId"]
+                }
+                if ($isWinBoot) {
+                    $scriptText = New-WindowsBootstrapScript @bootArgs
+                    $scriptBytes = [System.Text.Encoding]::ASCII.GetBytes($scriptText)
+                } else {
+                    $scriptText = New-LinuxBootstrapScript @bootArgs
+                    $scriptBytes = $Utf8NoBom.GetBytes($scriptText)
+                }
+                Write-DashboardLog "Serving $path (token id=$($tokRec["id"]), serverUrl=$serverUrl, hostId=$($tokRec["hostId"])) to $remoteIpStr"
                 Send-HttpResponse -Stream $stream -StatusCode 200 -ContentType "text/plain; charset=utf-8" -BodyBytes $scriptBytes
             }
             elseif ($method -eq "POST" -and $path -eq "/api/enroll") {
-                $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers
+                # Spec 3.7: token -> body size -> JSON -> fields (table order). Only the first violation is returned.
+                $plainTok = if ($req.Headers.ContainsKey("x-meshdeck-enroll-token")) { ([string]$req.Headers["x-meshdeck-enroll-token"]).Trim() } else { "" }
+                $tokRes = Resolve-EnrollToken -Plain $plainTok -Purpose "enroll"
+                if (-not $tokRes.Ok) {
+                    Write-DashboardLog "Rejected POST /api/enroll ($($tokRes.Code)) from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode $tokRes.Status -Data (New-ErrorBody -Code $tokRes.Code -Message $tokRes.Message)
+                    continue
+                }
+                $tokRec = $tokRes.Record
+                $tokId = [string]$tokRec["id"]
+                $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers -MaxBytes $MaxEnrollBodyBytes
                 if (-not $parsedReq.ok) {
-                    Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data ([ordered]@{ ok = $false; error = $parsedReq.error })
+                    $errCode = switch ([int]$parsedReq.status) { 413 { "payload_too_large" } 411 { "length_required" } default { "invalid_json" } }
+                    Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data (New-ErrorBody -Code $errCode -Message $parsedReq.error)
                     continue
                 }
                 $body = $parsedReq.body
+                $enrollErr = $null
+                $tokPlatform = [string]$tokRec["platform"]
+                $tokHostId = [string]$tokRec["hostId"]
+                $tokReplace = [bool]$tokRec["replace"]
+
                 $platform = ([string](Get-PropVal -Obj $body -Name "platform" -Default "")).Trim().ToLowerInvariant()
                 if ($platform -ne "linux" -and $platform -ne "windows") {
-                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid platform (must be linux or windows)" })
-                    continue
+                    $enrollErr = @(400, "invalid_platform", "platform は windows か linux")
+                } elseif ($tokPlatform -ne "any" -and $tokPlatform -ne $platform) {
+                    $enrollErr = @(403, "platform_mismatch", "このトークンは $tokPlatform 用です")
                 }
-                $user = ([string](Get-PropVal -Obj $body -Name "user" -Default "")).Trim()
-                if ($user -notmatch $UserNamePattern) {
-                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid user (must match ^[A-Za-z0-9._-]{1,32}$)" })
-                    continue
-                }
-                $lan = ([string](Get-PropVal -Obj $body -Name "lan" -Default "")).Trim()
-                if ([string]::IsNullOrWhiteSpace($lan) -and $null -ne $remoteIpObj) {
-                    $effIp = if ($remoteIpObj.IsIPv4MappedToIPv6) { $remoteIpObj.MapToIPv4() } else { $remoteIpObj }
-                    $effIpStr = $effIp.ToString()
-                    if ($effIpStr -match '^[A-Za-z0-9.\-:]+$') {
-                        $lan = $effIpStr
-                    }
-                }
-                if (-not [string]::IsNullOrWhiteSpace($lan) -and $lan -notmatch '^[A-Za-z0-9.\-:]+$') {
-                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid lan address" })
-                    continue
-                }
-                $tailscale = ([string](Get-PropVal -Obj $body -Name "tailscale" -Default "")).Trim()
-                if (-not [string]::IsNullOrWhiteSpace($tailscale) -and $tailscale -notmatch '^[A-Za-z0-9._\-]+$') {
-                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid tailscale hostname" })
-                    continue
-                }
-                $hostname = ([string](Get-PropVal -Obj $body -Name "hostname" -Default "")).Trim()
-                if ([string]::IsNullOrWhiteSpace($hostname)) {
-                    $hostname = if (-not [string]::IsNullOrWhiteSpace($lan)) { $lan } else { "node" }
-                }
-                $mac = ([string](Get-PropVal -Obj $body -Name "mac" -Default "")).Trim()
-                $osLabel = ([string](Get-PropVal -Obj $body -Name "os" -Default "")).Trim()
-                if ([string]::IsNullOrWhiteSpace($osLabel)) {
-                    $osLabel = if ($platform -eq "linux") { "Linux" } else { "Windows" }
-                }
-                $pubKey = ([string](Get-PropVal -Obj $body -Name "publicKey" -Default "")).Trim()
-                $hasPubKey = (-not [string]::IsNullOrWhiteSpace($pubKey))
-                if ($hasPubKey) {
-                    if ($pubKey.Contains("`r") -or $pubKey.Contains("`n") -or ($pubKey -notmatch $SshPubKeyPattern)) {
-                        Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid ssh public key format" })
-                        continue
+
+                $hostsMap = Read-HostsMapOrdered
+                $requestedHostId = ""
+                $updateOf = $null
+                if ($null -eq $enrollErr) {
+                    $requestedHostId = ([string](Get-PropVal -Obj $body -Name "hostId" -Default "")).Trim()
+                    # A reserved ID is adopted when the body omits hostId (older senders); a different one is rejected.
+                    if ([string]::IsNullOrWhiteSpace($requestedHostId) -and -not [string]::IsNullOrWhiteSpace($tokHostId)) { $requestedHostId = $tokHostId }
+                    if (-not [string]::IsNullOrWhiteSpace($requestedHostId)) {
+                        if ($requestedHostId -cnotmatch $NewHostIdPattern) {
+                            $enrollErr = @(400, "invalid_host_id", "hostId は ^[a-z0-9][a-z0-9-]{1,31}$")
+                        } elseif (-not [string]::IsNullOrWhiteSpace($tokHostId) -and $requestedHostId -cne $tokHostId) {
+                            $enrollErr = @(403, "host_id_mismatch", "hostId がトークンの予約 ID と一致しません")
+                        } elseif (-not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId) -and [string]::Equals($requestedHostId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $enrollErr = @(409, "id_is_hub", "ハブの ID は使えません")
+                        } elseif (Test-HostIdExists -HostsMap $hostsMap -HostId $requestedHostId) {
+                            if ($tokReplace -and $requestedHostId -ceq $tokHostId) {
+                                $updateOf = $requestedHostId
+                            } else {
+                                $enrollErr = @(409, "host_exists", "ID '$requestedHostId' は登録済みです。既存のピアはダッシュボードの「既存のピアを更新」でトークンを発行してください")
+                            }
+                        }
                     }
                 }
 
+                $hostname = ""
+                $user = ""
+                $lan = ""
+                $tailscale = ""
+                $mac = ""
+                $osLabel = ""
+                $pubKey = ""
+                if ($null -eq $enrollErr) {
+                    $hostname = ([string](Get-PropVal -Obj $body -Name "hostname" -Default "")).Trim()
+                    if ($hostname -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$') { $enrollErr = @(400, "invalid_hostname", "hostname が不正です") }
+                }
+                if ($null -eq $enrollErr) {
+                    $user = ([string](Get-PropVal -Obj $body -Name "user" -Default "")).Trim()
+                    if ($user -notmatch $UserNamePattern) { $enrollErr = @(400, "invalid_user", "user は ^[A-Za-z0-9._-]{1,32}$") }
+                }
+                if ($null -eq $enrollErr) {
+                    $lan = ([string](Get-PropVal -Obj $body -Name "lan" -Default "")).Trim()
+                    if ([string]::IsNullOrWhiteSpace($lan)) {
+                        if ($null -ne $remoteIpObj) {
+                            $effIp = if ($remoteIpObj.IsIPv4MappedToIPv6) { $remoteIpObj.MapToIPv4() } else { $remoteIpObj }
+                            $lan = $effIp.ToString()
+                            $pct = $lan.IndexOf('%')
+                            if ($pct -ge 0) { $lan = $lan.Substring(0, $pct) }
+                        }
+                    } else {
+                        $lanIp = $null
+                        if ($lan.Length -gt 45 -or -not [System.Net.IPAddress]::TryParse($lan, [ref]$lanIp)) {
+                            $enrollErr = @(400, "invalid_lan", "lan は IP アドレス")
+                        }
+                    }
+                }
+                if ($null -eq $enrollErr) {
+                    $tailscale = ([string](Get-PropVal -Obj $body -Name "tailscale" -Default "")).Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($tailscale) -and $tailscale -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$') {
+                        $enrollErr = @(400, "invalid_tailscale", "tailscale は短い名前（FQDN 不可）")
+                    }
+                }
+                if ($null -eq $enrollErr) {
+                    $mac = ([string](Get-PropVal -Obj $body -Name "mac" -Default "")).Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($mac) -and $mac -notmatch '^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$') {
+                        $enrollErr = @(400, "invalid_mac", "mac の形式が不正です")
+                    }
+                }
+                if ($null -eq $enrollErr) {
+                    $osLabel = ([string](Get-PropVal -Obj $body -Name "os" -Default "")).Trim()
+                    if ($osLabel.Length -gt 64 -or $osLabel -match '[\x00-\x1F\x7F]') {
+                        $enrollErr = @(400, "invalid_os", "os は 64 文字以下・制御文字なし")
+                    }
+                }
+                $keyFpr = ""
+                if ($null -eq $enrollErr) {
+                    $pubKey = ([string](Get-PropVal -Obj $body -Name "publicKey" -Default "")).Trim()
+                    $keyOk = (-not [string]::IsNullOrWhiteSpace($pubKey)) -and (-not $pubKey.Contains("`r")) -and (-not $pubKey.Contains("`n")) -and
+                        ($pubKey.Length -le 8192) -and ($pubKey -match $SshPubKeyPattern) -and (Test-Base64Text (Get-SshKeyBlob $pubKey))
+                    if ($keyOk) {
+                        $keyFpr = Get-SshPublicKeyTextFingerprint -PublicKey $pubKey
+                        # ssh-keygen (when present) is the decoding check; without it the structural base64 check stands.
+                        if ([string]::IsNullOrWhiteSpace($keyFpr) -and (Test-SshKeygenAvailable)) { $keyOk = $false }
+                    }
+                    if (-not $keyOk) { $enrollErr = @(400, "invalid_public_key", "publicKey が無いか、OpenSSH 公開鍵 1 行の形式ではありません") }
+                }
+
+                $existingPending = @(Read-PendingHostsList)
+                if ($null -eq $enrollErr) {
+                    # Spec 3.7 / 3.10: same key as a pending entry or any state/keys/*.pub -> 409, except the reserved ID's own key on replace.
+                    $newBlob = Get-SshKeyBlob $pubKey
+                    $dupKey = $false
+                    foreach ($it in $existingPending) {
+                        if ((Get-SshKeyBlob ([string](Get-PropVal -Obj $it -Name "publicKey" -Default ""))) -ceq $newBlob) { $dupKey = $true }
+                    }
+                    if (Test-Path -LiteralPath $KeysDir -PathType Container) {
+                        foreach ($kf in @(Get-ChildItem -LiteralPath $KeysDir -File -Filter "*.pub" -ErrorAction SilentlyContinue)) {
+                            $kText = ""
+                            try { $kText = [System.IO.File]::ReadAllText($kf.FullName, $Utf8NoBom) } catch { continue }
+                            if ((Get-SshKeyBlob $kText) -cne $newBlob) { continue }
+                            $kId = [System.IO.Path]::GetFileNameWithoutExtension($kf.Name)
+                            if ($null -ne $updateOf -and [string]::Equals($kId, $updateOf, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                            $dupKey = $true
+                        }
+                    }
+                    if ($dupKey) {
+                        $enrollErr = @(409, "duplicate_key", "同じ公開鍵の登録待ち、または登録済みのホストがあります")
+                    } elseif ($existingPending.Count -ge $MaxPendingHosts) {
+                        $enrollErr = @(429, "pending_full", "登録待ちが $MaxPendingHosts 件に達しています。不要なものを却下してください")
+                    }
+                }
+                if ($null -ne $enrollErr) {
+                    # 4xx: the token is not consumed.
+                    Write-DashboardLog "Rejected enrollment (token id=$tokId, $($enrollErr[1])) from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode ([int]$enrollErr[0]) -Data (New-ErrorBody -Code ([string]$enrollErr[1]) -Message ([string]$enrollErr[2]))
+                    continue
+                }
+
+                if ([string]::IsNullOrWhiteSpace($osLabel)) {
+                    $osLabel = if ($platform -eq "linux") { "Linux" } else { "Windows" }
+                }
                 $pendingId = [guid]::NewGuid().ToString("N").Substring(0, 12)
-                $suggestedId = Get-SuggestedHostId -Hostname $hostname -Platform $platform
+                $suggestedId = if (-not [string]::IsNullOrWhiteSpace($requestedHostId)) { $requestedHostId } else { Get-SuggestedHostId -Hostname $hostname -Platform $platform }
                 $receivedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+                # Spec 3.7 (M-4): never replace; flag matches on hostname / lan / ID against pending entries and registered hosts.
+                $dupSet = New-Object System.Collections.Generic.List[string]
+                $myIds = @(@($requestedHostId, $suggestedId) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                $sameText = {
+                    param([string]$A, [string]$B)
+                    return (-not [string]::IsNullOrWhiteSpace($A)) -and (-not [string]::IsNullOrWhiteSpace($B)) -and [string]::Equals($A.Trim(), $B.Trim(), [System.StringComparison]::OrdinalIgnoreCase)
+                }
+                foreach ($it in $existingPending) {
+                    $itPid = [string](Get-PropVal -Obj $it -Name "pendingId" -Default "")
+                    $hit = (& $sameText $hostname ([string](Get-PropVal -Obj $it -Name "hostname" -Default ""))) -or
+                        (& $sameText $lan ([string](Get-PropVal -Obj $it -Name "lan" -Default "")))
+                    foreach ($otherId in @([string](Get-PropVal -Obj $it -Name "requestedHostId" -Default ""), [string](Get-PropVal -Obj $it -Name "suggestedId" -Default ""))) {
+                        foreach ($mine in $myIds) { if (& $sameText $mine $otherId) { $hit = $true } }
+                    }
+                    if ($hit -and -not [string]::IsNullOrWhiteSpace($itPid) -and -not $dupSet.Contains($itPid)) { $dupSet.Add($itPid) }
+                }
+                foreach ($hk in @($hostsMap.Keys)) {
+                    $hid = [string]$hk
+                    if ($null -ne $updateOf -and [string]::Equals($hid, $updateOf, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+                    $he = $hostsMap[$hk]
+                    $hit = (& $sameText $hostname ([string](Get-PropVal -Obj $he -Name "hostname" -Default ""))) -or
+                        (& $sameText $lan ([string](Get-PropVal -Obj $he -Name "lan" -Default "")))
+                    foreach ($mine in $myIds) { if (& $sameText $mine $hid) { $hit = $true } }
+                    if ($hit -and -not $dupSet.Contains($hid)) { $dupSet.Add($hid) }
+                }
+
+                # existingFingerprint: for updateOf (spec 3.7), and also when suggestedId names an existing host (approval card, M-4).
+                $existingFpr = $null
+                $cmpId = if ($null -ne $updateOf) { $updateOf } elseif (Test-HostIdExists -HostsMap $hostsMap -HostId $suggestedId) { $suggestedId } else { "" }
+                if (-not [string]::IsNullOrWhiteSpace($cmpId) -and $cmpId -match $HostIdPattern) {
+                    $ef = Get-SshKeyFileFingerprint -Path (Get-KeyFilePath -HostId $cmpId)
+                    if (-not [string]::IsNullOrWhiteSpace($ef)) { $existingFpr = $ef }
+                }
 
                 $newItem = [ordered]@{
                     pendingId = $pendingId
                     suggestedId = $suggestedId
+                    requestedHostId = $requestedHostId
                     platform = $platform
                     hostname = $hostname
                     user = $user
@@ -1941,31 +2661,187 @@ try {
                     mac = $mac
                     os = $osLabel
                     publicKey = $pubKey
-                    hasPubKey = $hasPubKey
+                    hasPubKey = $true
+                    fingerprint = $(if ([string]::IsNullOrWhiteSpace($keyFpr)) { $null } else { $keyFpr })
+                    tokenId = $tokId
+                    duplicateOf = @($dupSet.ToArray())
+                    updateOf = $updateOf
+                    existingFingerprint = $existingFpr
                     sourceIp = $remoteIpStr
                     receivedAt = $receivedAt
                 }
 
-                $existing = @(Read-PendingHostsList)
-                $kept = New-Object System.Collections.Generic.List[object]
-                $kept.Add($newItem)
-                foreach ($it in $existing) {
-                    if ($kept.Count -ge 20) { break }
-                    $itLan = ([string](Get-PropVal -Obj $it -Name "lan" -Default "")).Trim()
-                    $itHost = ([string](Get-PropVal -Obj $it -Name "hostname" -Default "")).Trim()
-                    $sameLan = (-not [string]::IsNullOrWhiteSpace($lan)) -and (-not [string]::IsNullOrWhiteSpace($itLan)) -and [string]::Equals($itLan, $lan, [System.StringComparison]::OrdinalIgnoreCase)
-                    $sameHost = (-not [string]::IsNullOrWhiteSpace($hostname)) -and (-not [string]::IsNullOrWhiteSpace($itHost)) -and [string]::Equals($itHost, $hostname, [System.StringComparison]::OrdinalIgnoreCase)
-                    if ($sameLan -or $sameHost) { continue }
-                    $kept.Add($it)
+                # Spec 3.7 (m-12, fail closed): 1) mark the token used, 2) save the pending entry. Never the other way round.
+                $tokRec["usedAt"] = $receivedAt
+                $tokRec["usedByPendingId"] = $pendingId
+                try {
+                    Save-EnrollTokenStore -Tokens $tokRes.Tokens
+                } catch {
+                    Write-DashboardLog "ERROR: could not save enroll-tokens.json for token id=${tokId}: $($_.Exception.Message)"
+                    Send-JsonResponse -Stream $stream -StatusCode 500 -Data (New-ErrorBody -Code "internal_error" -Message "トークンの保存に失敗しました（登録待ちには入れていません）")
+                    continue
                 }
-                Save-PendingHostsList -Items $kept.ToArray()
-                Write-DashboardLog "Received enrollment pendingId=$pendingId suggestedId=$suggestedId platform=$platform host=$hostname lan=$lan from $remoteIpStr"
-                Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
+                try {
+                    $allPending = New-Object System.Collections.Generic.List[object]
+                    foreach ($it in $existingPending) { $allPending.Add($it) }
+                    $allPending.Add($newItem)
+                    Save-PendingHostsList -Items $allPending.ToArray()
+                } catch {
+                    Write-DashboardLog "ERROR: could not save pending-hosts.json (token id=$tokId is now used): $($_.Exception.Message)"
+                    Send-JsonResponse -Stream $stream -StatusCode 500 -Data (New-ErrorBody -Code "internal_error" -Message "登録待ちの保存に失敗しました。トークンを発行し直してください")
+                    continue
+                }
+                Write-DashboardLog "Received enrollment pendingId=$pendingId suggestedId=$suggestedId token id=$tokId platform=$platform host=$hostname lan=$lan updateOf=$updateOf duplicateOf=$($dupSet -join ',') from $remoteIpStr"
+                Send-JsonResponse -Stream $stream -StatusCode 201 -Data ([ordered]@{
                     ok = $true
                     pendingId = $pendingId
                     suggestedId = $suggestedId
-                    message = "登録を受け付けました。MeshDeck ダッシュボードで承認してください。"
+                    fingerprint = $newItem["fingerprint"]
+                    message = "Enrollment received. Approve it in the MeshDeck dashboard."
                 })
+            }
+            elseif ($path -eq "/api/enroll-tokens") {
+                # Spec 3.9: management token. GET = list (no plaintext / hash), POST = issue.
+                if (-not $authorized) {
+                    Write-DashboardLog "Unauthorized $method /api/enroll-tokens from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
+                    continue
+                }
+                if ($method -eq "GET") {
+                    $tokens = Read-EnrollTokenStore
+                    $nowDto = [DateTimeOffset]::UtcNow
+                    $outList = New-Object System.Collections.Generic.List[object]
+                    foreach ($t in $tokens) {
+                        $outList.Add([ordered]@{
+                            id = [string]$t["id"]
+                            platform = [string]$t["platform"]
+                            hostId = [string]$t["hostId"]
+                            replace = [bool]$t["replace"]
+                            createdAt = $t["createdAt"]
+                            expiresAt = $t["expiresAt"]
+                            enrollExpiresAt = $t["enrollExpiresAt"]
+                            state = (Get-EnrollTokenState -Record $t -Now $nowDto)
+                            usedByPendingId = $t["usedByPendingId"]
+                        })
+                    }
+                    Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{ ok = $true; tokens = @($outList.ToArray()) })
+                    continue
+                }
+                $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers
+                if (-not $parsedReq.ok) {
+                    Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data ([ordered]@{ ok = $false; error = $parsedReq.error })
+                    continue
+                }
+                $body = $parsedReq.body
+                $reqPlatform = ([string](Get-PropVal -Obj $body -Name "platform" -Default "")).Trim().ToLowerInvariant()
+                if ([string]::IsNullOrWhiteSpace($reqPlatform)) { $reqPlatform = "any" }
+                if (@("windows", "linux", "any") -notcontains $reqPlatform) {
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data (New-ErrorBody -Code "invalid_platform" -Message "platform は windows / linux / any")
+                    continue
+                }
+                $reqHostId = ([string](Get-PropVal -Obj $body -Name "hostId" -Default "")).Trim()
+                $replaceRaw = Get-PropVal -Obj $body -Name "replace" -Default $false
+                $reqReplace = ($replaceRaw -is [bool] -and $replaceRaw)
+                if (-not [string]::IsNullOrWhiteSpace($reqHostId) -and $reqHostId -cnotmatch $NewHostIdPattern) {
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data (New-ErrorBody -Code "invalid_host_id" -Message "hostId は ^[a-z0-9][a-z0-9-]{1,31}$")
+                    continue
+                }
+                $hubStatus = [string]$hubRes.Status
+                if ($hubStatus -eq "none" -or $hubStatus -eq "ambiguous") {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "hub_not_configured" -Message "ハブが未設定です（config/hosts.json に role:hub の行を 1 つだけ置いてください）")
+                    continue
+                }
+                $hubFpr = Get-HubKeyFingerprint
+                if (-not (Test-Path -LiteralPath $HubPubKeyFile -PathType Leaf) -or [string]::IsNullOrWhiteSpace($hubFpr)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "hub_key_missing" -Message "ハブの公開鍵（~/.ssh/id_ed25519_bridge.pub）が無いか、指紋を計算できません")
+                    continue
+                }
+                if (-not [string]::IsNullOrWhiteSpace($reqHostId) -and -not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId) -and
+                    [string]::Equals($reqHostId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "id_is_hub" -Message "ハブの ID は予約できません")
+                    continue
+                }
+                $hostsMapTok = Read-HostsMapOrdered
+                $idExists = Test-HostIdExists -HostsMap $hostsMapTok -HostId $reqHostId
+                if ($reqReplace -and (-not $idExists)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data (New-ErrorBody -Code "invalid_host_id" -Message "replace:true には登録済みのホスト ID が必要です")
+                    continue
+                }
+                if ($idExists -and -not $reqReplace) {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "host_exists" -Message "ID '$reqHostId' は登録済みです（更新するときは replace:true）")
+                    continue
+                }
+                $bases = Get-HubCommandBases -HubResult $hubRes
+                if ($null -eq $bases.Lan -and $null -eq $bases.Tailscale) {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "hub_address_missing" -Message "ハブの行に lan（127.0.0.1 以外）か tailscale / tailscaleIp を設定してください")
+                    continue
+                }
+                $tokens = Read-EnrollTokenStore
+                if ((Get-ActiveEnrollTokenCount -Tokens $tokens) -ge $MaxActiveEnrollTokens) {
+                    Send-JsonResponse -Stream $stream -StatusCode 429 -Data (New-ErrorBody -Code "too_many_tokens" -Message "有効な登録トークンが $MaxActiveEnrollTokens 件あります。不要なものを失効させてください")
+                    continue
+                }
+                $plainNew = New-EnrollTokenPlain
+                $usedIds = @($tokens | ForEach-Object { [string]$_["id"] })
+                $newTokId = New-RandomHexToken -HexLength 8
+                while ($usedIds -contains $newTokId) { $newTokId = New-RandomHexToken -HexLength 8 }
+                $nowDto = [DateTimeOffset]::UtcNow
+                $rec = [ordered]@{
+                    id = $newTokId
+                    sha256 = (Get-EnrollTokenHash -Plain $plainNew)
+                    createdAt = (Format-UtcStamp $nowDto)
+                    expiresAt = (Format-UtcStamp $nowDto.AddMinutes(30))
+                    enrollExpiresAt = (Format-UtcStamp $nowDto.AddMinutes(60))
+                    platform = $reqPlatform
+                    hostId = $reqHostId
+                    replace = [bool]$reqReplace
+                    usedAt = $null
+                    usedByPendingId = $null
+                    revokedAt = $null
+                }
+                $tokens.Add($rec)
+                Save-EnrollTokenStore -Tokens $tokens
+                Write-DashboardLog "Issued enroll token id=$newTokId platform=$reqPlatform hostId=$reqHostId replace=$reqReplace from $remoteIpStr"
+                Send-JsonResponse -Stream $stream -StatusCode 201 -Data ([ordered]@{
+                    ok = $true
+                    token = $plainNew
+                    id = $newTokId
+                    expiresAt = $rec["expiresAt"]
+                    enrollExpiresAt = $rec["enrollExpiresAt"]
+                    hostId = $reqHostId
+                    platform = $reqPlatform
+                    replace = [bool]$reqReplace
+                    hubFingerprint = $hubFpr
+                    urls = [ordered]@{ lan = $bases.Lan; tailscale = $bases.Tailscale }
+                    commands = (New-BootstrapCommandSet -Base $bases.Lan -Plain $plainNew)
+                    commandsTailscale = (New-BootstrapCommandSet -Base $bases.Tailscale -Plain $plainNew)
+                })
+            }
+            elseif ($method -eq "POST" -and $path -eq "/api/enroll-tokens/revoke") {
+                if (-not $authorized) {
+                    Write-DashboardLog "Unauthorized POST /api/enroll-tokens/revoke from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
+                    continue
+                }
+                $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers
+                if (-not $parsedReq.ok) {
+                    Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data ([ordered]@{ ok = $false; error = $parsedReq.error })
+                    continue
+                }
+                $revId = ([string](Get-PropVal -Obj $parsedReq.body -Name "id" -Default "")).Trim().ToLowerInvariant()
+                $tokens = Read-EnrollTokenStore
+                $target = $null
+                foreach ($t in $tokens) { if (-not [string]::IsNullOrWhiteSpace($revId) -and [string]$t["id"] -eq $revId) { $target = $t } }
+                if ($null -eq $target) {
+                    Send-JsonResponse -Stream $stream -StatusCode 404 -Data (New-ErrorBody -Code "token_not_found" -Message "トークンが見つかりません")
+                    continue
+                }
+                if ($null -eq $target["revokedAt"]) {
+                    $target["revokedAt"] = (Format-UtcStamp ([DateTimeOffset]::UtcNow))
+                }
+                Save-EnrollTokenStore -Tokens $tokens
+                Write-DashboardLog "Revoked enroll token id=$revId from $remoteIpStr"
+                Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{ ok = $true })
             }
             elseif ($method -eq "POST" -and $path -eq "/api/pending/approve") {
                 if (-not $authorized) {
@@ -2015,6 +2891,13 @@ try {
                 }
                 if (-not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId) -and [string]::Equals($finalId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)) {
                     Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "id_is_hub" -Message "ハブの ID '$finalId' には承認できません。別の ID を指定してください")
+                    continue
+                }
+                # Spec 1.5 / 3.10 (M-4): an existing peer ID (updateOf included) is only updated with "overwrite": true.
+                $overwriteRaw = Get-PropVal -Obj $body -Name "overwrite" -Default $false
+                $overwrite = ($overwriteRaw -is [bool] -and $overwriteRaw)
+                if ((Test-HostIdExists -HostsMap (Read-HostsMapOrdered) -HostId $finalId) -and -not $overwrite) {
+                    Send-JsonResponse -Stream $stream -StatusCode 409 -Data (New-ErrorBody -Code "host_exists" -Message "ID '$finalId' は登録済みです。鍵の指紋を確認してから overwrite:true で承認してください")
                     continue
                 }
 

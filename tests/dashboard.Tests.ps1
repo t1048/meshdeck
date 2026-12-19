@@ -175,6 +175,13 @@ exit 0
     $testPort = Get-FreeTcpPort -Preferred 18766
     $baseUrl = "http://127.0.0.1:$testPort"
 
+    # Spec 3.9: issuing enrollment tokens needs the hub key (~/.ssh/id_ed25519_bridge.pub). Give the server an isolated
+    # USERPROFILE with a generated key so the real ~/.ssh is never read or written.
+    $tmpProfile = Join-Path $tmpParent 'profile'
+    $script:TestKeyDir = Join-Path $tmpParent 'keys'
+    New-Item -ItemType Directory -Path (Join-Path $tmpProfile '.ssh'), $script:TestKeyDir -Force | Out-Null
+    & ssh-keygen -q -t ed25519 -f (Join-Path (Join-Path $tmpProfile '.ssh') 'id_ed25519_bridge') -N '""' -C 'test-hub-bridge' | Out-Null
+
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'powershell.exe'
     $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script:ServerScript`" -Port $testPort -BridgeRoot `"$tmpRoot`""
@@ -182,6 +189,7 @@ exit 0
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables['USERPROFILE'] = $tmpProfile
 
     $serverProc = New-Object System.Diagnostics.Process
     $serverProc.StartInfo = $psi
@@ -209,6 +217,21 @@ exit 0
     }
     $script:DashToken = ([System.IO.File]::ReadAllText((Join-Path (Join-Path $tmpRoot 'dashboard') 'token.txt'), $utf8NoBom)).Trim()
 
+    # Spec 3.9: one enrollment token per bootstrap / enroll (plaintext is returned once).
+    function New-TestEnrollToken {
+        param([string]$Platform = 'any')
+        $r = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll-tokens" -BodyJson ((@{ platform = $Platform } | ConvertTo-Json -Compress))
+        if ($r.StatusCode -ne 201) { throw "enroll token issue failed: $($r.StatusCode) $($r.Text)" }
+        return ($r.Text | ConvertFrom-Json)
+    }
+    # Spec 3.7: publicKey is required and must be a real OpenSSH key.
+    function New-TestPublicKey {
+        param([string]$Name)
+        $p = Join-Path $script:TestKeyDir $Name
+        & ssh-keygen -q -t ed25519 -f $p -N '""' -C "$Name-bridge" | Out-Null
+        return ([System.IO.File]::ReadAllText("$p.pub")).Trim()
+    }
+
     # Test (a): GET /api/health
     Invoke-TestCase -Name 'GET /api/health returns 200 ok=true' -Body {
         $res = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/api/health"
@@ -228,17 +251,25 @@ exit 0
         Assert-True ($null -ne $obj.PSObject.Properties['pendingHosts']) 'pendingHosts property missing'
         Assert-Equal (@($obj.pendingHosts).Count) 0 'Initial pendingHosts should be empty'
         Assert-True ($null -eq $obj.PSObject.Properties['linuxEnrollCmd']) 'linuxEnrollCmd property should be removed'
-        Assert-True ($null -ne $obj.PSObject.Properties['linuxSetupCmd']) 'linuxSetupCmd property missing'
-        Assert-True (([string]$obj.linuxSetupCmd).Contains('/download/setup-linux.sh')) 'linuxSetupCmd should reference /download/setup-linux.sh'
+        # Spec 3.3: token-less setup commands are no longer part of /api/status.
+        Assert-True ($null -eq $obj.PSObject.Properties['linuxSetupCmd']) 'linuxSetupCmd property should be removed'
+        Assert-True ($null -eq $obj.PSObject.Properties['windowsSetupCmd']) 'windowsSetupCmd property should be removed'
     }
 
-    # Test (c): GET /download/setup-linux.sh returns 200 and /download/enroll-linux.sh returns 404
-    Invoke-TestCase -Name 'GET /download/setup-linux.sh returns 200, LF-only, contains --hub-url and --no-sleep' -Body {
-        $res = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/setup-linux.sh"
+    # Test (c): GET /download/setup-linux.sh needs an enrollment token; /download/enroll-linux.sh returns 404
+    Invoke-TestCase -Name 'GET /download/setup-linux.sh requires ?t=, returns LF-only script with --hub-url, --enroll-token and --no-sleep' -Body {
+        $noTok = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/setup-linux.sh"
+        Assert-Equal $noTok.StatusCode 401 'setup-linux.sh without token'
+        Assert-Equal (($noTok.Text | ConvertFrom-Json).error) 'token_invalid' 'error code without token'
+        $tok = New-TestEnrollToken -Platform 'linux'
+        $res = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/setup-linux.sh?t=$($tok.token)"
         Assert-Equal $res.StatusCode 200 'HTTP status'
         Assert-True (-not $res.Text.Contains("`r")) 'setup-linux.sh must be LF-only (no CR)'
         Assert-True ($res.Text.Contains('--hub-url')) 'setup-linux.sh must pass --hub-url'
+        Assert-True ($res.Text.Contains('--enroll-token')) 'setup-linux.sh must pass --enroll-token'
         Assert-True ($res.Text.Contains('--no-sleep')) 'setup-linux.sh must pass --no-sleep'
+        Assert-True ($res.Text.Contains('/dev/tty')) 'setup-linux.sh must ask for confirmation on /dev/tty'
+        Assert-True ($res.Text.Contains('DEST_ROOT="$HOME/meshdeck"')) 'setup-linux.sh must extract to ~/meshdeck'
     }
 
     Invoke-TestCase -Name 'install-bridge.sh is LF-only and configures AC-only no-sleep without touching battery settings' -Body {
@@ -274,16 +305,26 @@ exit 0
         Assert-Equal $res.StatusCode 404 'enroll-linux.sh should return 404'
     }
 
-    Invoke-TestCase -Name 'GET /download/setup-windows.ps1 returns 200 and contains /api/enroll' -Body {
-        $res = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/setup-windows.ps1"
+    Invoke-TestCase -Name 'GET /download/setup-windows.ps1 requires ?t= and contains /api/enroll with the enroll token header' -Body {
+        $noTok = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/setup-windows.ps1"
+        Assert-Equal $noTok.StatusCode 401 'setup-windows.ps1 without token'
+        $old = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/setup-old-pc.ps1"
+        Assert-Equal $old.StatusCode 404 'setup-old-pc.ps1 alias is removed'
+        $tok = New-TestEnrollToken -Platform 'windows'
+        $res = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/setup-windows.ps1?t=$($tok.token)"
         Assert-Equal $res.StatusCode 200 'HTTP status'
         Assert-True ($res.Text.Contains('/api/enroll')) 'setup-windows.ps1 must auto-enroll to /api/enroll'
+        Assert-True ($res.Text.Contains('X-MeshDeck-Enroll-Token')) 'setup-windows.ps1 must send X-MeshDeck-Enroll-Token'
+        Assert-True ($res.Text.Contains('Join-Path $env:USERPROFILE "meshdeck"')) 'setup-windows.ps1 must extract to %USERPROFILE%\meshdeck'
+        Assert-True (-not $res.Text.Contains('Documents\PCsetup"')) 'setup-windows.ps1 must not extract to Documents\PCsetup'
     }
 
-    # Test (d): POST /api/enroll adds pending Linux node and deduplicates on re-POST
+    # Test (d): POST /api/enroll needs a token, never replaces an existing pending entry, and flags duplicateOf (spec 3.7)
     $script:enrolledPendingId = ''
-    $samplePubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForDashboardUnitTest00001 alice@mint-box'
-    Invoke-TestCase -Name 'POST /api/enroll adds pending Linux node and deduplicates on re-POST' -Body {
+    $script:duplicatePendingId = ''
+    $samplePubKey = New-TestPublicKey -Name 'mint-box'
+    $secondPubKey = New-TestPublicKey -Name 'mint-box-2'
+    Invoke-TestCase -Name 'POST /api/enroll requires a token, keeps existing pending entries and flags duplicateOf' -Body {
         $payload1 = (@{
             platform = 'linux'
             hostname = 'Mint_Box_01'
@@ -295,24 +336,41 @@ exit 0
             publicKey = $samplePubKey
         } | ConvertTo-Json -Compress)
 
-        $res1 = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll" -BodyJson $payload1
-        Assert-Equal $res1.StatusCode 200 'First enroll status'
+        $resNoTok = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll" -BodyJson $payload1
+        Assert-Equal $resNoTok.StatusCode 401 'Enroll without token'
+
+        $tok1 = New-TestEnrollToken -Platform 'linux'
+        $res1 = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll" -BodyJson $payload1 -Headers @{ 'X-MeshDeck-Enroll-Token' = $tok1.token }
+        Assert-Equal $res1.StatusCode 201 'First enroll status'
         $obj1 = $res1.Text | ConvertFrom-Json
         Assert-True ([bool]$obj1.ok) 'First enroll ok=true'
         Assert-Equal $obj1.suggestedId 'mint-box-01' 'suggestedId normalized'
         Assert-True (-not [string]::IsNullOrWhiteSpace([string]$obj1.pendingId)) 'pendingId returned'
+        $script:enrolledPendingId = [string]$obj1.pendingId
 
-        # Re-POST same host/lan -> should deduplicate
-        $res2 = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll" -BodyJson $payload1
-        Assert-Equal $res2.StatusCode 200 'Second enroll status'
-        $obj2 = $res2.Text | ConvertFrom-Json
-        Assert-True ([bool]$obj2.ok) 'Second enroll ok=true'
-        $script:enrolledPendingId = [string]$obj2.pendingId
+        # The same token cannot be used twice.
+        $resUsed = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll" -BodyJson $payload1 -Headers @{ 'X-MeshDeck-Enroll-Token' = $tok1.token }
+        Assert-Equal $resUsed.StatusCode 403 'Used token'
+
+        # Same hostname / LAN with another key and token -> a second entry with duplicateOf (no replacement).
+        $payload2 = (@{
+            platform = 'linux'
+            hostname = 'Mint_Box_01'
+            user = 'alice'
+            lan = '192.0.2.21'
+            os = 'Linux Mint 22'
+            publicKey = $secondPubKey
+        } | ConvertTo-Json -Compress)
+        $tok2 = New-TestEnrollToken -Platform 'linux'
+        $res2 = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll" -BodyJson $payload2 -Headers @{ 'X-MeshDeck-Enroll-Token' = $tok2.token }
+        Assert-Equal $res2.StatusCode 201 'Second enroll status'
+        $script:duplicatePendingId = [string](($res2.Text | ConvertFrom-Json).pendingId)
 
         $st = (Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/api/status").Text | ConvertFrom-Json
         $pending = @($st.pendingHosts)
-        Assert-Equal $pending.Count 1 'Deduplicated pendingHosts count should be 1'
-        Assert-Equal $pending[0].pendingId $script:enrolledPendingId 'Latest pendingId should be kept'
+        Assert-Equal $pending.Count 2 'Both pending entries should be kept'
+        $dupEntry = @($pending | Where-Object { $_.pendingId -eq $script:duplicatePendingId })[0]
+        Assert-True (@($dupEntry.duplicateOf) -contains $script:enrolledPendingId) 'Second entry should list the first in duplicateOf'
         Assert-True ([bool]$pending[0].hasPubKey) 'hasPubKey should be true'
     }
 
@@ -330,7 +388,9 @@ exit 0
         Assert-Equal $obj.id 'mint-laptop' 'Approved id'
         Assert-Equal $obj.platform 'linux' 'Approved platform'
         Assert-True ([bool]$obj.sshConfigSynced) 'sshConfigSynced should be true via stub'
-        Assert-Equal (@($obj.pendingHosts).Count) 0 'pendingHosts should be empty after approve'
+        # Only the approved entry leaves the list; the duplicate from test (d) stays (spec 3.7: no replacement).
+        Assert-Equal (@($obj.pendingHosts).Count) 1 'only the duplicate entry should remain after approve'
+        Assert-Equal (@($obj.pendingHosts)[0].pendingId) $script:duplicatePendingId 'remaining entry is the duplicate'
 
         # Verify temp hosts.json
         $hostsRaw = [System.IO.File]::ReadAllText((Join-Path (Join-Path $tmpRoot 'config') 'hosts.json'), $utf8NoBom) | ConvertFrom-Json
@@ -346,9 +406,17 @@ exit 0
         $savedKey = ([System.IO.File]::ReadAllText($keyPath, $utf8NoBom)).Trim()
         Assert-Equal $savedKey $samplePubKey 'Saved public key content matches'
 
-        # Verify pending-hosts.json is empty
+        # Verify pending-hosts.json holds only the duplicate
         $pendingRaw = [System.IO.File]::ReadAllText((Join-Path (Join-Path $tmpRoot 'state') 'pending-hosts.json'), $utf8NoBom) | ConvertFrom-Json
-        Assert-Equal (@($pendingRaw.pending).Count) 0 'pending-hosts.json should have 0 items'
+        Assert-Equal (@($pendingRaw.pending).Count) 1 'pending-hosts.json should have 1 item'
+
+        # Spec 1.5 (M-4): approving onto an existing ID needs overwrite:true.
+        $overBody = (@{ pendingId = $script:duplicatePendingId; id = 'mint-laptop' } | ConvertTo-Json -Compress)
+        $resExists = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/pending/approve" -BodyJson $overBody
+        Assert-Equal $resExists.StatusCode 409 'approve onto an existing id without overwrite'
+        Assert-Equal (($resExists.Text | ConvertFrom-Json).error) 'host_exists' 'error code host_exists'
+        $savedAfter = ([System.IO.File]::ReadAllText($keyPath, $utf8NoBom)).Trim()
+        Assert-Equal $savedAfter $samplePubKey 'key file unchanged after 409'
     }
 
     # Test (f): POST /api/pending/dismiss removes a second enrolled node
@@ -359,9 +427,11 @@ exit 0
             user = 'alice'
             lan = '192.0.2.22'
             os = 'Windows 11 Pro'
+            publicKey = (New-TestPublicKey -Name 'win-second')
         } | ConvertTo-Json -Compress)
 
-        $enrollRes = (Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll" -BodyJson $payload2).Text | ConvertFrom-Json
+        $tok = New-TestEnrollToken -Platform 'windows'
+        $enrollRes = (Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/enroll" -BodyJson $payload2 -Headers @{ 'X-MeshDeck-Enroll-Token' = $tok.token }).Text | ConvertFrom-Json
         $pid2 = [string]$enrollRes.pendingId
         Assert-True (-not [string]::IsNullOrWhiteSpace($pid2)) 'Second enroll pendingId'
 
@@ -371,30 +441,41 @@ exit 0
         $obj = $res.Text | ConvertFrom-Json
         Assert-True ([bool]$obj.ok) 'Dismiss ok=true'
         Assert-Equal $obj.dismissed $pid2 'Dismissed id matches'
-        Assert-Equal (@($obj.pendingHosts).Count) 0 'pendingHosts empty after dismiss'
+        Assert-True (-not (@($obj.pendingHosts | ForEach-Object { $_.pendingId }) -contains $pid2)) 'dismissed entry is gone from pendingHosts'
 
         # Dismissing again returns 404
         $resAgain = Invoke-RawHttp -Method 'POST' -Uri "$baseUrl/api/pending/dismiss" -BodyJson $dismissBody
         Assert-Equal $resAgain.StatusCode 404 'Re-dismiss should return 404'
     }
 
-    # Bonus Test (g): GET /download/bridge-setup.zip builds and rebuilds when source file is newer
-    Invoke-TestCase -Name 'GET /download/bridge-setup.zip builds and rebuilds when stale' -Body {
+    # Bonus Test (g): spec 3.6 (m-13): the zip needs a token or the admin header, is not rebuilt on download,
+    # and is rebuilt (when stale) by the bootstrap download that embeds its hash.
+    Invoke-TestCase -Name 'GET /download/bridge-setup.zip needs auth, is not rebuilt on download, bootstrap rebuilds when stale' -Body {
+        $resNoAuth = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/bridge-setup.zip" -NoAuth
+        Assert-Equal $resNoAuth.StatusCode 401 'zip without token or admin header'
+
         $res1 = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/bridge-setup.zip"
-        Assert-Equal $res1.StatusCode 200 'First zip download status'
+        Assert-Equal $res1.StatusCode 200 'First zip download status (admin header)'
         Assert-True ($res1.Bytes.Length -gt 0) 'Zip bytes non-empty'
 
-        $zipPath = Join-Path (Join-Path (Join-Path $tmpRoot 'state') 'dist') 'bridge-setup.zip'
-        Assert-True (Test-Path -LiteralPath $zipPath -PathType Leaf) 'bridge-setup.zip created'
+        $zipPath = Join-Path (Join-Path (Join-Path $tmpRoot 'state') 'dist') 'meshdeck-setup.zip'
+        Assert-True (Test-Path -LiteralPath $zipPath -PathType Leaf) 'meshdeck-setup.zip created'
         # Backdate zip timestamp by 10 seconds to simulate stale zip
         $staleTime = (Get-Date).AddSeconds(-10)
         (Get-Item -LiteralPath $zipPath).LastWriteTime = $staleTime
         $beforeUtc = (Get-Item -LiteralPath $zipPath).LastWriteTimeUtc
 
-        $res2 = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/bridge-setup.zip"
-        Assert-Equal $res2.StatusCode 200 'Second zip download status'
+        $tok = New-TestEnrollToken -Platform 'linux'
+        $res2 = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/bridge-setup.zip?t=$($tok.token)" -NoAuth
+        Assert-Equal $res2.StatusCode 200 'Second zip download status (enroll token)'
+        Assert-Equal ((Get-Item -LiteralPath $zipPath).LastWriteTimeUtc) $beforeUtc 'zip download must not rebuild the zip'
+
+        $res3 = Invoke-RawHttp -Method 'GET' -Uri "$baseUrl/download/setup-linux.sh?t=$($tok.token)" -NoAuth
+        Assert-Equal $res3.StatusCode 200 'bootstrap download status'
         $afterUtc = (Get-Item -LiteralPath $zipPath).LastWriteTimeUtc
-        Assert-True ($afterUtc -gt $beforeUtc) 'Stale bridge-setup.zip should have been rebuilt'
+        Assert-True ($afterUtc -gt $beforeUtc) 'Stale zip should have been rebuilt by the bootstrap download'
+        $zipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+        Assert-True ($res3.Text.Contains("ZIP_SHA256='$zipSha'")) 'bootstrap embeds the SHA-256 of the current zip'
     }
 
     # Test (h): POST /api/hosts/probe validates response shape for new-pc and 404 for unknown host
