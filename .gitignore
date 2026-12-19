@@ -1,8 +1,9 @@
 # Local secrets & runtime configuration
 config/hosts.json
+config/hub-host.json
 dashboard/token.txt
 
-# Local state (runs, keys, logs, rustdesk-passwords.json, dist/bridge-setup.zip)
+# Local state (runs, keys, logs, rustdesk-passwords.json, dist/meshdeck-setup.zip)
 state/
 
 # Runner job queue on peers
