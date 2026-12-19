@@ -145,6 +145,10 @@ pc msg inbox -All -Json
 ## Tests
 
 ```powershell
+# Run all (recommended)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-all.ps1
+
+# Run individually
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\pc.Tests.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\dashboard.Tests.ps1
 ```

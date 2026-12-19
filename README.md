@@ -143,6 +143,10 @@ pc msg inbox -All -Json
 ## テスト
 
 ```powershell
+# 一括実行（推奨）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\run-all.ps1
+
+# 個別実行
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\pc.Tests.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\dashboard.Tests.ps1
 ```
