@@ -7,7 +7,7 @@
     Run local checks on this machine. Enabled by default when -Peer is omitted.
 
 .PARAMETER Peer
-    SSH host alias (e.g., old-pc, old-pc-ts, new-pc, new-pc-ts) to test
+    SSH host alias (e.g., win-peer, win-peer-ts, hub-pc, hub-pc-ts) to test
     end-to-end connectivity, key auth, password rejection, admin elevation,
     and PowerShell 7 remoting.
 
@@ -234,35 +234,92 @@ if ($runLocal) {
             Write-Fail "RustDesk service config" "direct-server = 'Y' missing in $svcRdCfg (run Install-Bridge.ps1 -RepairRustDesk)"
         }
 
-        $rdFwTcp = Get-NetFirewallRule -Name "TwoPC-Bridge-RustDesk-TCP" -ErrorAction SilentlyContinue
+        $rdFwTcp = Get-NetFirewallRule -Name "MeshDeck-RustDesk-TCP" -ErrorAction SilentlyContinue
         if ($null -ne $rdFwTcp -and [string]$rdFwTcp.Enabled -eq "True") {
-            Write-Pass "Firewall RustDesk TCP 21118" "TwoPC-Bridge-RustDesk-TCP Enabled=True"
+            Write-Pass "Firewall RustDesk TCP 21118" "MeshDeck-RustDesk-TCP Enabled=True"
         } else {
             Write-Fail "Firewall RustDesk TCP 21118" "Rule missing or disabled (run Install-Bridge.ps1 -RepairRustDesk)"
         }
 
-        $rdFwDirectUdp = Get-NetFirewallRule -Name "TwoPC-Bridge-RustDesk-DirectUDP" -ErrorAction SilentlyContinue
+        $rdFwDirectUdp = Get-NetFirewallRule -Name "MeshDeck-RustDesk-DirectUDP" -ErrorAction SilentlyContinue
         if ($null -ne $rdFwDirectUdp -and [string]$rdFwDirectUdp.Enabled -eq "True") {
             $directUdpPortFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rdFwDirectUdp -ErrorAction SilentlyContinue
             if ($null -ne $directUdpPortFilter -and [string]$directUdpPortFilter.LocalPort -eq "21118" -and [string]$directUdpPortFilter.Protocol -eq "UDP") {
-                Write-Pass "Firewall RustDesk Direct UDP 21118" "TwoPC-Bridge-RustDesk-DirectUDP LocalPort=21118/UDP"
+                Write-Pass "Firewall RustDesk Direct UDP 21118" "MeshDeck-RustDesk-DirectUDP LocalPort=21118/UDP"
             } else {
                 Write-Warn "Firewall RustDesk Direct UDP 21118" "LocalPort=$(if ($directUdpPortFilter) { "$($directUdpPortFilter.LocalPort)/$($directUdpPortFilter.Protocol)" } else { 'unknown' }) (expected 21118/UDP; run Install-Bridge.ps1 -RepairRustDesk)"
             }
         } else {
-            Write-Warn "Firewall RustDesk Direct UDP 21118" "Rule TwoPC-Bridge-RustDesk-DirectUDP missing or disabled (run Install-Bridge.ps1 -RepairRustDesk)"
+            Write-Warn "Firewall RustDesk Direct UDP 21118" "Rule MeshDeck-RustDesk-DirectUDP missing or disabled (run Install-Bridge.ps1 -RepairRustDesk)"
         }
 
-        $rdFwUdp = Get-NetFirewallRule -Name "TwoPC-Bridge-RustDesk-UDP" -ErrorAction SilentlyContinue
+        $rdFwUdp = Get-NetFirewallRule -Name "MeshDeck-RustDesk-UDP" -ErrorAction SilentlyContinue
         if ($null -ne $rdFwUdp -and [string]$rdFwUdp.Enabled -eq "True") {
             $udpPortFilter = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rdFwUdp -ErrorAction SilentlyContinue
             if ($null -ne $udpPortFilter -and [string]$udpPortFilter.LocalPort -eq "21119") {
-                Write-Pass "Firewall RustDesk Discovery UDP 21119" "TwoPC-Bridge-RustDesk-UDP LocalPort=21119"
+                Write-Pass "Firewall RustDesk Discovery UDP 21119" "MeshDeck-RustDesk-UDP LocalPort=21119"
             } else {
                 Write-Warn "Firewall RustDesk Discovery UDP 21119" "LocalPort=$(if ($udpPortFilter) { $udpPortFilter.LocalPort } else { 'unknown' }) (expected 21119; run Install-Bridge.ps1 -RepairRustDesk)"
             }
         } else {
-            Write-Warn "Firewall RustDesk Discovery UDP 21119" "Rule TwoPC-Bridge-RustDesk-UDP missing or disabled"
+            Write-Warn "Firewall RustDesk Discovery UDP 21119" "Rule MeshDeck-RustDesk-UDP missing or disabled"
+        }
+    }
+
+    # 6c. Legacy (pre-MeshDeck) leftovers: firewall rules and scheduled task
+    # MIGRATION(legacy-names): detect leftovers of the TwoPC-Bridge-* naming (re-run Install-Bridge.ps1 to clean up).
+    $legacyFwRules = @(Get-NetFirewallRule -Name "TwoPC-Bridge-*" -ErrorAction SilentlyContinue)
+    if ($legacyFwRules.Count -gt 0) {
+        Write-Warn "Legacy firewall rules" "$(@($legacyFwRules | ForEach-Object { $_.Name }) -join ', ') still present (re-run Install-Bridge.ps1 -HostId <id>)"
+    } else {
+        Write-Pass "Legacy firewall rules" "none"
+    }
+    # MIGRATION(legacy-names): legacy runner task name (TwoPC-Bridge-*).
+    $legacyTasks = @(Get-ScheduledTask -TaskName "TwoPC-Bridge-*" -ErrorAction SilentlyContinue)
+    if ($legacyTasks.Count -gt 0) {
+        Write-Warn "Legacy scheduled tasks" "$(@($legacyTasks | ForEach-Object { $_.TaskName }) -join ', ') still present (re-run Install-Bridge.ps1 -HostId <id>)"
+    } else {
+        Write-Pass "Legacy scheduled tasks" "none"
+    }
+
+    # 6d. Dashboard firewall rule: only on the hub
+    $isHubHost = $null
+    try {
+        Import-Module (Join-Path $PSScriptRoot '..\lib\Capability.psm1') -Force -DisableNameChecking
+        $hubInfo = Get-HubHost
+        $selfId = Resolve-SelfHostId -BridgeRoot $bridgeRoot
+        if ($hubInfo.HubId -and $selfId) {
+            $isHubHost = ($hubInfo.HubId -ieq $selfId)
+        }
+    } catch {
+        $isHubHost = $null
+    }
+    $dashRule = Get-NetFirewallRule -Name "MeshDeck-Dashboard-8766" -ErrorAction SilentlyContinue
+    if ($null -eq $isHubHost) {
+        Write-Warn "Firewall MeshDeck-Dashboard-8766" "Skipped (hub or self host ID could not be resolved)"
+    } elseif ($isHubHost) {
+        if ($null -ne $dashRule -and [string]$dashRule.Enabled -eq "True") {
+            Write-Pass "Firewall MeshDeck-Dashboard-8766" "Enabled=True (this PC is the hub)"
+        } else {
+            Write-Fail "Firewall MeshDeck-Dashboard-8766" "Rule missing or disabled on the hub (run Install-Bridge.ps1 -HostId <hub id>)"
+        }
+    } elseif ($null -ne $dashRule) {
+        Write-Warn "Firewall MeshDeck-Dashboard-8766" "Present on a non-hub PC (re-run Install-Bridge.ps1 -HostId <id> to remove)"
+    } else {
+        Write-Pass "Firewall MeshDeck-Dashboard-8766" "Not present (this PC is not the hub)"
+    }
+
+    # 6e. sshd_config managed block marker
+    if (Test-Path -LiteralPath $sshdConfigPath) {
+        try {
+            $markerRaw = [System.IO.File]::ReadAllText($sshdConfigPath, [System.Text.Encoding]::UTF8)
+            if ($markerRaw -match "(?m)^\s*#\s*BEGIN MESHDECK\s*$") {
+                Write-Pass "sshd_config managed block" "# BEGIN MESHDECK present"
+            } else {
+                Write-Warn "sshd_config managed block" "# BEGIN MESHDECK not found (re-run Install-Bridge.ps1 -HostId <id>)"
+            }
+        } catch {
+            Write-Warn "sshd_config managed block" "Could not read $sshdConfigPath ($($_.Exception.Message))"
         }
     }
 
@@ -461,7 +518,7 @@ if ($Peer) {
             Write-Pass "Peer RustDesk TCP 21118 ($Peer)" "Reachable at ${peerAddr}:21118"
         } else {
             $fixHint = if ($peerPlatform -eq "linux") {
-                "run 'bash ~/PCsetup/setup/install-bridge.sh --repair-rustdesk' on peer (legacy layout: ~/PCsetup/bridge/setup/install-bridge.sh)"
+                "run 'bash ~/meshdeck/setup/install-bridge.sh --repair-rustdesk' on peer"
             } else {
                 "run 'Install-Bridge.ps1 -RepairRustDesk' as Admin on peer"
             }

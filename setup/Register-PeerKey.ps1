@@ -4,13 +4,13 @@
     and optionally authorizes the peer PC's public key in
     C:\ProgramData\ssh\administrators_authorized_keys.
 
-.PARAMETER Role
-    Legacy local PC role: "new" ("new-pc") or "old" ("old-pc"). Kept for
-    backward compatibility.
-
 .PARAMETER HostId
-    Explicit local host ID from hosts.json (e.g., "new-pc", "old-pc").
-    Auto-detected from hosts.json using $env:COMPUTERNAME when omitted.
+    Local host ID (a key of config/hosts.json, e.g. "win-peer").
+    When omitted it is resolved from state/hub-link.json, state/self.json,
+    then the hosts.json entry whose hostname matches $env:COMPUTERNAME.
+    If it still cannot be resolved, hosts are excluded by hostname only and a
+    warning is shown. The former -Role new|old parameter has been removed
+    (passing it exits 2).
 
 .PARAMETER PeerPubKeyPath
     Path to a file containing the peer PC's public key.
@@ -28,10 +28,11 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("new", "old")]
-    [string]$Role,
-
     [string]$HostId,
+
+    # Removed parameter: accepted only to print a migration hint and exit 2.
+    [Parameter(DontShow = $true)]
+    [string]$Role,
 
     [string]$PeerPubKeyPath,
 
@@ -44,6 +45,14 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# -Role was removed (spec 2.1). Checked before anything else.
+if ($PSBoundParameters.ContainsKey("Role")) {
+    Write-Host "ERROR: -Role has been removed. Use -HostId <id> instead (e.g. -HostId win-peer)." -ForegroundColor Red
+    exit 2
+}
+
+Import-Module (Join-Path $PSScriptRoot '..\lib\Capability.psm1') -Force -DisableNameChecking
 
 function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -98,6 +107,78 @@ function New-BridgeKeyPair {
     }
 }
 
+function Remove-ManagedSshConfigBlocks {
+    # Spec 6.1: drop every MeshDeck block and every legacy block from ~/.ssh/config lines.
+    param([string[]]$Lines = @())
+    $kept = New-Object System.Collections.Generic.List[string]
+    $inManaged = $false
+    foreach ($line in $Lines) {
+        # MIGRATION(ssh-config-markers): legacy PC-BRIDGE / TWO-PC-BRIDGE blocks are removed too.
+        if ($line -match "^\s*#\s*BEGIN (MESHDECK|PC-BRIDGE|TWO-PC-BRIDGE)\s*$") {
+            $inManaged = $true
+            continue
+        }
+        # MIGRATION(ssh-config-markers): legacy END markers.
+        if ($line -match "^\s*#\s*END (MESHDECK|PC-BRIDGE|TWO-PC-BRIDGE)\s*$") {
+            $inManaged = $false
+            continue
+        }
+        if (-not $inManaged) {
+            $kept.Add($line)
+        }
+    }
+    while ($kept.Count -gt 0 -and [string]::IsNullOrWhiteSpace($kept[$kept.Count - 1])) {
+        $kept.RemoveAt($kept.Count - 1)
+    }
+    return $kept.ToArray()
+}
+
+function New-SshConfigManagedBlock {
+    # Spec 2.4: one "Host <id>" (LAN) and "Host <id>-ts" (Tailscale) entry per host, skipping this PC
+    # (Test-IsSelfHost: ID match, or hostname match even when the ID is unknown).
+    # Returns Lines (BEGIN/END MESHDECK block), Aliases and Skipped (host IDs treated as self).
+    param(
+        [object]$HostsConfig,
+        [string]$SelfHostId = ""
+    )
+    $managedLines = New-Object System.Collections.Generic.List[string]
+    $aliases = New-Object System.Collections.Generic.List[string]
+    $skipped = New-Object System.Collections.Generic.List[string]
+    $managedLines.Add("# BEGIN MESHDECK")
+    $entryCount = 0
+    foreach ($h in @(Get-NormalizedHosts -Hosts $HostsConfig)) {
+        $peerId = [string]$h.Name
+        if (Test-IsSelfHost -HostEntry $h -SelfHostId $SelfHostId) {
+            $skipped.Add($peerId)
+            continue
+        }
+        $peerUser = [string]$h.User
+        $peerLan = [string]$h.LanIp
+        $peerTs = [string]$h.TailscaleHost
+        foreach ($pair in @(@($peerId, $peerLan), @("$peerId-ts", $peerTs))) {
+            $alias = [string]$pair[0]
+            $target = [string]$pair[1]
+            if (-not $target) { continue }
+            if ($entryCount -gt 0) { $managedLines.Add("") }
+            $managedLines.Add("Host $alias")
+            $managedLines.Add("    HostName $target")
+            if ($peerUser) { $managedLines.Add("    User $peerUser") }
+            $managedLines.Add("    IdentityFile ~/.ssh/id_ed25519_bridge")
+            $managedLines.Add("    IdentitiesOnly yes")
+            $managedLines.Add("    ServerAliveInterval 30")
+            $managedLines.Add("    StrictHostKeyChecking accept-new")
+            $aliases.Add($alias)
+            $entryCount++
+        }
+    }
+    $managedLines.Add("# END MESHDECK")
+    return [PSCustomObject]@{
+        Lines   = $managedLines.ToArray()
+        Aliases = $aliases.ToArray()
+        Skipped = $skipped.ToArray()
+    }
+}
+
 $bridgeRoot = Split-Path -Parent $PSScriptRoot
 $hostsPath = Join-Path $bridgeRoot "config\hosts.json"
 if (-not (Test-Path -LiteralPath $hostsPath)) {
@@ -105,30 +186,21 @@ if (-not (Test-Path -LiteralPath $hostsPath)) {
     exit 1
 }
 
-$hostsConfig = Get-Content -LiteralPath $hostsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-
-# Detect self host ID from -HostId, -Role, or $env:COMPUTERNAME
-$selfHostId = $null
-if ($HostId) {
-    $selfHostId = $HostId
-    Write-Host "[INFO] Using explicit -HostId '$selfHostId'." -ForegroundColor Gray
-} elseif ($Role) {
-    $selfHostId = if ($Role -eq "new") { "new-pc" } else { "old-pc" }
-    Write-Host "[INFO] Mapped legacy -Role '$Role' to host ID '$selfHostId'." -ForegroundColor Gray
-} else {
-    $computerName = $env:COMPUTERNAME
-    foreach ($prop in $hostsConfig.hosts.PSObject.Properties) {
-        if ($prop.Value.hostname -ieq $computerName) {
-            $selfHostId = $prop.Name
-            break
-        }
-    }
-    if (-not $selfHostId) {
-        Write-Host "ERROR: Could not auto-detect host ID for computer '$computerName'. Please specify -HostId <id> or -Role new|old." -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "[INFO] Auto-detected host ID '$selfHostId' from hostname '$computerName'." -ForegroundColor Gray
+try {
+    $hostsConfig = [System.IO.File]::ReadAllText($hostsPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+} catch {
+    Write-Host "ERROR: Could not parse $hostsPath ($($_.Exception.Message))" -ForegroundColor Red
+    exit 1
 }
+
+# Resolve self host ID (spec 2.2): -HostId, state/hub-link.json, state/self.json, hosts.json hostname
+$selfHostId = Resolve-SelfHostId -Explicit $HostId -BridgeRoot $bridgeRoot -Config $hostsConfig
+if ($selfHostId) {
+    Write-Host "[INFO] Using host ID '$selfHostId'." -ForegroundColor Gray
+} else {
+    Write-Host "[WARN] Could not resolve this PC's host ID (computer '$env:COMPUTERNAME'); excluding hosts by hostname only. Pass -HostId <id> to be explicit." -ForegroundColor Yellow
+}
+$keyComment = if ($selfHostId) { $selfHostId } else { ConvertTo-HostId -Hostname ([string]$env:COMPUTERNAME) }
 
 # Ensure ~/.ssh exists
 $sshDir = Join-Path $env:USERPROFILE ".ssh"
@@ -144,7 +216,7 @@ if (-not $SyncConfigOnly) {
     # Generate id_ed25519_bridge if missing
     if (-not (Test-Path -LiteralPath $keyPath)) {
         Write-Host "[INFO] Generating SSH key pair at $keyPath ..." -ForegroundColor Gray
-        New-BridgeKeyPair -KeyPath $keyPath -Comment "$selfHostId-bridge"
+        New-BridgeKeyPair -KeyPath $keyPath -Comment "$keyComment-bridge"
         Write-Host "[OK]   Generated passphrase-less ed25519 key: $keyPath" -ForegroundColor Green
     } else {
         Write-Host "[OK]   Existing key pair found: $keyPath" -ForegroundColor Green
@@ -156,8 +228,8 @@ if (-not $SyncConfigOnly) {
     }
 }
 
-# Update ~/.ssh/config with managed marker block (# BEGIN PC-BRIDGE / # END PC-BRIDGE)
-# and remove any legacy # BEGIN TWO-PC-BRIDGE / # END TWO-PC-BRIDGE block.
+# Update ~/.ssh/config with the managed block (# BEGIN MESHDECK / # END MESHDECK).
+# All existing MeshDeck blocks and legacy blocks are removed first (spec 6.1).
 $sshConfigPath = Join-Path $sshDir "config"
 $existingConfig = ""
 if (Test-Path -LiteralPath $sshConfigPath) {
@@ -167,70 +239,17 @@ if (Test-Path -LiteralPath $sshConfigPath) {
     }
 }
 
-$keptLines = New-Object System.Collections.Generic.List[string]
+$keptLines = @()
 if ($existingConfig.Length -gt 0) {
-    $inManaged = $false
-    foreach ($line in ($existingConfig -split "`r?`n")) {
-        if ($line -match "^\s*#\s*BEGIN (PC-BRIDGE|TWO-PC-BRIDGE)\s*$") {
-            $inManaged = $true
-            continue
-        }
-        if ($line -match "^\s*#\s*END (PC-BRIDGE|TWO-PC-BRIDGE)\s*$") {
-            $inManaged = $false
-            continue
-        }
-        if (-not $inManaged) {
-            $keptLines.Add($line)
-        }
-    }
+    $keptLines = @(Remove-ManagedSshConfigBlocks -Lines ($existingConfig -split "`r?`n"))
 }
 
-while ($keptLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($keptLines[$keptLines.Count - 1])) {
-    $keptLines.RemoveAt($keptLines.Count - 1)
+$managedBlock = New-SshConfigManagedBlock -HostsConfig $hostsConfig -SelfHostId $selfHostId
+$managedLines = @($managedBlock.Lines)
+$addedAliases = @($managedBlock.Aliases)
+if (@($managedBlock.Skipped).Count -gt 0) {
+    Write-Host "[INFO] Excluded this PC from ssh config: $(@($managedBlock.Skipped) -join ', ')" -ForegroundColor Gray
 }
-
-$managedLines = New-Object System.Collections.Generic.List[string]
-$managedLines.Add("# BEGIN PC-BRIDGE")
-$addedAliases = New-Object System.Collections.Generic.List[string]
-$entryCount = 0
-
-foreach ($prop in $hostsConfig.hosts.PSObject.Properties) {
-    $peerId = [string]$prop.Name
-    if ($peerId -ieq $selfHostId) {
-        continue
-    }
-    $peerHost = $prop.Value
-    $peerUser = [string]$peerHost.user
-    $peerLan = [string]$peerHost.lan
-    $peerTs = [string]$peerHost.tailscale
-
-    if ($peerLan) {
-        if ($entryCount -gt 0) { $managedLines.Add("") }
-        $managedLines.Add("Host $peerId")
-        $managedLines.Add("    HostName $peerLan")
-        if ($peerUser) { $managedLines.Add("    User $peerUser") }
-        $managedLines.Add("    IdentityFile ~/.ssh/id_ed25519_bridge")
-        $managedLines.Add("    IdentitiesOnly yes")
-        $managedLines.Add("    ServerAliveInterval 30")
-        $managedLines.Add("    StrictHostKeyChecking accept-new")
-        $addedAliases.Add($peerId)
-        $entryCount++
-    }
-    if ($peerTs) {
-        if ($entryCount -gt 0) { $managedLines.Add("") }
-        $peerTsAlias = "$peerId-ts"
-        $managedLines.Add("Host $peerTsAlias")
-        $managedLines.Add("    HostName $peerTs")
-        if ($peerUser) { $managedLines.Add("    User $peerUser") }
-        $managedLines.Add("    IdentityFile ~/.ssh/id_ed25519_bridge")
-        $managedLines.Add("    IdentitiesOnly yes")
-        $managedLines.Add("    ServerAliveInterval 30")
-        $managedLines.Add("    StrictHostKeyChecking accept-new")
-        $addedAliases.Add($peerTsAlias)
-        $entryCount++
-    }
-}
-$managedLines.Add("# END PC-BRIDGE")
 
 $finalLines = New-Object System.Collections.Generic.List[string]
 foreach ($l in $keptLines) { $finalLines.Add($l) }

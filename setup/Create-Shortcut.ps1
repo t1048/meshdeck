@@ -8,6 +8,7 @@ $DesktopDir = [Environment]::GetFolderPath("Desktop")
 if ([string]::IsNullOrWhiteSpace($DesktopDir)) {
     $DesktopDir = Join-Path $env:USERPROFILE "Desktop"
 }
+# MIGRATION(shortcut-names): remove desktop shortcuts created under the pre-MeshDeck names.
 foreach ($legacyName in @("TwoPC Bridge Dashboard.lnk", "PC Bridge Dashboard.lnk")) {
     $LegacyShortcutPath = Join-Path $DesktopDir $legacyName
     if (Test-Path -LiteralPath $LegacyShortcutPath) {

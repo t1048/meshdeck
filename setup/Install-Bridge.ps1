@@ -3,9 +3,12 @@
     Idempotent MeshDeck node installer (OpenSSH, firewall,
     winget dependencies, PowerShell remoting, power settings, and PATH).
 
-.PARAMETER Role
-    Target PC role: "new" or "old". Auto-detected from hosts.json using
-    $env:COMPUTERNAME when omitted.
+.PARAMETER HostId
+    Host ID of this PC (a key of config/hosts.json, e.g. "win-peer").
+    When omitted it is resolved in this order: state/hub-link.json,
+    state/self.json, then the hosts.json entry whose hostname matches
+    $env:COMPUTERNAME. Exits with code 2 when it cannot be resolved.
+    The former -Role new|old parameter has been removed (passing it exits 2).
 
 .PARAMETER SkipWinget
     Skip installing prerequisite tools via winget.
@@ -26,11 +29,15 @@
 
 .PARAMETER RustDeskPassword
     Optional permanent RustDesk password (12-64 ASCII alphanumeric characters).
-    Falls back to environment variable PC_BRIDGE_RUSTDESK_PASSWORD when omitted.
+    Falls back to environment variable MESHDECK_RUSTDESK_PASSWORD when omitted
+    (MIGRATION(env-var): the legacy PC_BRIDGE_RUSTDESK_PASSWORD is read last).
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("new", "old")]
+    [string]$HostId,
+
+    # Removed parameter: accepted only to print a migration hint and exit 2.
+    [Parameter(DontShow = $true)]
     [string]$Role,
 
     [switch]$SkipWinget,
@@ -48,6 +55,14 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# -Role was removed (spec 2.1). Checked before anything else so no admin rights are needed.
+if ($PSBoundParameters.ContainsKey("Role")) {
+    Write-Host "ERROR: -Role has been removed. Use -HostId <id> instead (e.g. -HostId win-peer)." -ForegroundColor Red
+    exit 2
+}
+
+Import-Module (Join-Path $PSScriptRoot '..\lib\Capability.psm1') -Force -DisableNameChecking
 
 function Write-Step {
     param([string]$Message)
@@ -117,27 +132,61 @@ function Set-RustDeskTomlOption {
     [System.IO.File]::WriteAllText($Path, (($lines.ToArray()) -join "`n") + "`n", $utf8NoBom)
 }
 
+function Get-EffectiveRustDeskPassword {
+    param([string]$Explicit = "")
+    if (-not [string]::IsNullOrEmpty($Explicit)) { return $Explicit }
+    if (-not [string]::IsNullOrEmpty($env:MESHDECK_RUSTDESK_PASSWORD)) { return $env:MESHDECK_RUSTDESK_PASSWORD }
+    # MIGRATION(env-var): legacy variable name, read only when MESHDECK_RUSTDESK_PASSWORD is unset.
+    if (-not [string]::IsNullOrEmpty($env:PC_BRIDGE_RUSTDESK_PASSWORD)) { return $env:PC_BRIDGE_RUSTDESK_PASSWORD }
+    return ""
+}
+
+function Remove-LegacyFirewallRules {
+    # Spec 6.1: delete legacy rules before the MeshDeck-* rules are created.
+    param([switch]$RustDeskOnly)
+    # MIGRATION(firewall-names): legacy rule names / display names from the Two-PC Bridge era.
+    $namePattern = if ($RustDeskOnly) { "TwoPC-Bridge-RustDesk-*" } else { "TwoPC-Bridge-*" }
+    # MIGRATION(firewall-names): legacy display name prefix.
+    $displayPattern = if ($RustDeskOnly) { "Two-PC Bridge RustDesk*" } else { "Two-PC Bridge*" }
+    $legacy = @()
+    $legacy += @(Get-NetFirewallRule -Name $namePattern -ErrorAction SilentlyContinue)
+    $legacy += @(Get-NetFirewallRule -DisplayName $displayPattern -ErrorAction SilentlyContinue)
+    $seen = @{}
+    foreach ($rule in $legacy) {
+        if ($null -eq $rule) { continue }
+        $ruleName = [string]$rule.Name
+        if ($seen.ContainsKey($ruleName)) { continue }
+        $seen[$ruleName] = $true
+        try {
+            Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop
+            Write-Ok "Removed legacy firewall rule '$ruleName' ($($rule.DisplayName))."
+        } catch {
+            Write-Warn "Could not remove legacy firewall rule '$ruleName': $($_.Exception.Message)"
+        }
+    }
+}
+
 function Configure-RustDeskFirewall {
     $allowedRemote = @("LocalSubnet", "100.64.0.0/10")
     Ensure-FirewallRule `
-        -Name "TwoPC-Bridge-RustDesk-TCP" `
-        -DisplayName "Two-PC Bridge RustDesk Direct (TCP)" `
+        -Name "MeshDeck-RustDesk-TCP" `
+        -DisplayName "MeshDeck RustDesk Direct (TCP)" `
         -Description "Inbound RustDesk direct IP access restricted to LAN and Tailscale." `
         -Protocol "TCP" `
         -LocalPort 21118 `
         -RemoteAddress $allowedRemote
 
     Ensure-FirewallRule `
-        -Name "TwoPC-Bridge-RustDesk-DirectUDP" `
-        -DisplayName "Two-PC Bridge RustDesk Direct (UDP 21118)" `
+        -Name "MeshDeck-RustDesk-DirectUDP" `
+        -DisplayName "MeshDeck RustDesk Direct (UDP 21118)" `
         -Description "Inbound RustDesk direct UDP access restricted to LAN and Tailscale." `
         -Protocol "UDP" `
         -LocalPort 21118 `
         -RemoteAddress $allowedRemote
 
     Ensure-FirewallRule `
-        -Name "TwoPC-Bridge-RustDesk-UDP" `
-        -DisplayName "Two-PC Bridge RustDesk Discovery (UDP 21119)" `
+        -Name "MeshDeck-RustDesk-UDP" `
+        -DisplayName "MeshDeck RustDesk Discovery (UDP 21119)" `
         -Description "Inbound RustDesk LAN discovery access restricted to LAN and Tailscale." `
         -Protocol "UDP" `
         -LocalPort 21119 `
@@ -149,10 +198,7 @@ function Repair-RustDeskDirectIp {
         [switch]$Strict,
         [string]$Password = ""
     )
-    $effectivePassword = $Password
-    if ([string]::IsNullOrEmpty($effectivePassword) -and -not [string]::IsNullOrEmpty($env:PC_BRIDGE_RUSTDESK_PASSWORD)) {
-        $effectivePassword = $env:PC_BRIDGE_RUSTDESK_PASSWORD
-    }
+    $effectivePassword = Get-EffectiveRustDeskPassword -Explicit $Password
     if (-not [string]::IsNullOrEmpty($effectivePassword) -and ($effectivePassword -notmatch '^[A-Za-z0-9]{12,64}$')) {
         Write-Host "ERROR: RustDesk password must match ^[A-Za-z0-9]{12,64}$ (12-64 ASCII alphanumeric characters)." -ForegroundColor Red
         throw "Invalid RustDesk password format."
@@ -316,14 +362,325 @@ function Ensure-FirewallRule {
     }
 }
 
-# Validate RustDesk password early if provided via parameter or environment variable
-$effectiveRustDeskPassword = if (-not [string]::IsNullOrEmpty($RustDeskPassword)) {
-    $RustDeskPassword
-} elseif (-not [string]::IsNullOrEmpty($env:PC_BRIDGE_RUSTDESK_PASSWORD)) {
-    $env:PC_BRIDGE_RUSTDESK_PASSWORD
-} else {
-    ""
+function Get-FullPathOrSelf {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            return ((Resolve-Path -LiteralPath $Path).ProviderPath).TrimEnd("\")
+        }
+        return ([System.IO.Path]::GetFullPath($Path)).TrimEnd("\")
+    } catch {
+        return $Path.TrimEnd("\")
+    }
 }
+
+function Test-PathRelated {
+    # True when A and B are the same directory, or one is an ancestor of the other (case-insensitive).
+    param([string]$PathA, [string]$PathB)
+    $a = Get-FullPathOrSelf -Path $PathA
+    $b = Get-FullPathOrSelf -Path $PathB
+    if (-not $a -or -not $b) { return $false }
+    if ($a.Equals($b, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($a.StartsWith($b + "\", [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($b.StartsWith($a + "\", [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $false
+}
+
+function Get-LegacyRootCandidates {
+    # Spec 6.1 (M-6): legacy install roots, in lookup order.
+    param([string]$UserProfile = $env:USERPROFILE)
+    # MIGRATION(legacy-root): pre-flattening layout (Documents\PCsetup\bridge) and flattened repo (Documents\PCsetup).
+    return @(
+        (Join-Path $UserProfile "Documents\PCsetup\bridge"),  # MIGRATION(legacy-root)
+        (Join-Path $UserProfile "Documents\PCsetup")  # MIGRATION(legacy-root)
+    )
+}
+
+function Copy-LegacyHostsJson {
+    # Spec 6.1 (M-6): when the new root has no config/hosts.json, copy the first one found in a legacy root.
+    # Returns the copied source path, or "" when nothing was copied.
+    param(
+        [Parameter(Mandatory = $true)][string]$BridgeRoot,
+        [string[]]$Candidates = @()
+    )
+    $target = Join-Path $BridgeRoot "config\hosts.json"
+    if (Test-Path -LiteralPath $target) { return "" }
+    foreach ($candidateRoot in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidateRoot)) { continue }
+        $src = Join-Path $candidateRoot "config\hosts.json"
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }
+        if ((Get-FullPathOrSelf -Path $src) -ieq (Get-FullPathOrSelf -Path $target)) { continue }
+        $targetDir = Split-Path -Parent $target
+        if (-not (Test-Path -LiteralPath $targetDir)) {
+            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $src -Destination $target
+        return $src
+    }
+    return ""
+}
+
+function Merge-HubHostJson {
+    # Spec 3.6: merge config/hub-host.json into config/hosts.json (created when missing).
+    # The hub entry is added or updated key by key (keys absent from hub-host.json, e.g. mac, are kept);
+    # any other entry with role "hub" is changed to "peer" with a warning. Other entries are preserved.
+    # Returns $true when hosts.json was written.
+    param([Parameter(Mandatory = $true)][string]$BridgeRoot)
+    $hubHostPath = Join-Path $BridgeRoot "config\hub-host.json"
+    $hostsPath = Join-Path $BridgeRoot "config\hosts.json"
+    if (-not (Test-Path -LiteralPath $hubHostPath -PathType Leaf)) { return $false }
+
+    try {
+        $hubHost = [System.IO.File]::ReadAllText($hubHostPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    } catch {
+        Write-Warn "config/hub-host.json is not valid JSON; skipped merge ($($_.Exception.Message))."
+        return $false
+    }
+    $hubId = ""
+    $hubEntry = $null
+    if ($null -ne $hubHost) {
+        if ($null -ne $hubHost.PSObject.Properties["id"]) { $hubId = ([string]$hubHost.id).Trim() }
+        if ($null -ne $hubHost.PSObject.Properties["host"]) { $hubEntry = $hubHost.host }
+    }
+    if ([string]::IsNullOrWhiteSpace($hubId) -or $null -eq $hubEntry -or $hubEntry -is [string] -or $hubEntry -is [System.ValueType]) {
+        Write-Warn "config/hub-host.json lacks 'id' or 'host'; skipped merge."
+        return $false
+    }
+
+    $config = $null
+    if (Test-Path -LiteralPath $hostsPath -PathType Leaf) {
+        try {
+            $config = [System.IO.File]::ReadAllText($hostsPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        } catch {
+            Write-Warn "config/hosts.json is not valid JSON; skipped hub-host merge to avoid overwriting it ($($_.Exception.Message))."
+            return $false
+        }
+    }
+    if ($null -eq $config) { $config = [PSCustomObject]@{} }
+    if ($null -eq $config.PSObject.Properties["hosts"] -or $null -eq $config.hosts) {
+        $config | Add-Member -NotePropertyName "hosts" -NotePropertyValue ([PSCustomObject]@{}) -Force
+    }
+    $hostsObj = $config.hosts
+
+    foreach ($prop in @($hostsObj.PSObject.Properties)) {
+        if ($prop.Name -ieq $hubId) { continue }
+        $entry = $prop.Value
+        if ($null -eq $entry -or $entry -is [string] -or $entry -is [System.ValueType]) { continue }
+        $roleProp = $entry.PSObject.Properties["role"]
+        if ($null -ne $roleProp -and ([string]$roleProp.Value).Trim().ToLowerInvariant() -eq "hub") {
+            $roleProp.Value = "peer"
+            Write-Warn "hosts.json: '$($prop.Name)' had role 'hub'; changed to 'peer' (hub is '$hubId' from hub-host.json)."
+        }
+    }
+
+    $existingProp = $null
+    foreach ($prop in @($hostsObj.PSObject.Properties)) {
+        if ($prop.Name -ieq $hubId) { $existingProp = $prop; break }
+    }
+    if ($null -ne $existingProp -and $null -ne $existingProp.Value -and -not ($existingProp.Value -is [string]) -and -not ($existingProp.Value -is [System.ValueType])) {
+        $target = $existingProp.Value
+        foreach ($kv in @($hubEntry.PSObject.Properties)) {
+            $target | Add-Member -NotePropertyName $kv.Name -NotePropertyValue $kv.Value -Force
+        }
+    } else {
+        if ($null -ne $existingProp) { $hostsObj.PSObject.Properties.Remove($existingProp.Name) }
+        $hostsObj | Add-Member -NotePropertyName $hubId -NotePropertyValue $hubEntry -Force
+    }
+
+    $configDir = Split-Path -Parent $hostsPath
+    if (-not (Test-Path -LiteralPath $configDir)) {
+        New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    }
+    Write-Utf8NoBom -Path $hostsPath -Content (($config | ConvertTo-Json -Depth 20) + "`r`n")
+    return $true
+}
+
+function Write-SelfJson {
+    # Spec 2.2: state/self.json = {"version":1,"hostId":"<id>","writtenAt":"<UTC ISO>"} (UTF-8, no BOM).
+    param(
+        [Parameter(Mandatory = $true)][string]$BridgeRoot,
+        [Parameter(Mandatory = $true)][string]$HostId
+    )
+    $stateDir = Join-Path $BridgeRoot "state"
+    if (-not (Test-Path -LiteralPath $stateDir)) {
+        New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
+    }
+    $writtenAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+    $idJson = ConvertTo-Json -InputObject $HostId -Compress
+    $content = '{"version":1,"hostId":' + $idJson + ',"writtenAt":"' + $writtenAt + '"}' + "`n"
+    $path = Join-Path $stateDir "self.json"
+    Write-Utf8NoBom -Path $path -Content $content
+    return $path
+}
+
+function Get-LegacyRootNotices {
+    # Spec 6.1 (M-6): messages about legacy install roots. Never deletes anything.
+    param(
+        [Parameter(Mandatory = $true)][string]$BridgeRoot,
+        [string[]]$Candidates = @()
+    )
+    $notices = New-Object System.Collections.Generic.List[string]
+    foreach ($candidateRoot in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidateRoot)) { continue }
+        if (-not (Test-Path -LiteralPath $candidateRoot -PathType Container)) { continue }
+        if (Test-PathRelated -PathA $candidateRoot -PathB $BridgeRoot) { continue }
+        if (Test-Path -LiteralPath (Join-Path $candidateRoot "dashboard\token.txt") -PathType Leaf) {
+            $notices.Add("Legacy location '$candidateRoot' may be in use as the hub repository (dashboard\token.txt exists); deletion is NOT recommended.")
+        } else {
+            $notices.Add("Legacy install '$candidateRoot' is no longer needed. Verify MeshDeck works from '$BridgeRoot', then delete it manually.")
+        }
+        if (Test-Path -LiteralPath (Join-Path $candidateRoot "state") -PathType Container) {
+            $notices.Add("Legacy state '$(Join-Path $candidateRoot 'state')' was NOT migrated (copy it manually if needed).")
+        }
+    }
+    return $notices.ToArray()
+}
+
+function Split-SshdManagedBlocks {
+    # Removes every managed block (current and legacy markers) from sshd_config lines.
+    # Returns Filtered (remaining lines) and ExistingAllowUsers (users found on AllowUsers lines inside managed blocks).
+    param([string[]]$Lines = @())
+    $filtered = New-Object System.Collections.Generic.List[string]
+    $existingUsers = New-Object System.Collections.Generic.List[string]
+    $inManagedBlock = $false
+    foreach ($line in $Lines) {
+        # MIGRATION(sshd-markers): also strip legacy TWO-PC-BRIDGE / TWO-PC-BRIDGE-MATCH blocks.
+        if ($line -match "^\s*#\s*BEGIN (MESHDECK|TWO-PC-BRIDGE)(-MATCH)?\s*$") {
+            $inManagedBlock = $true
+            continue
+        }
+        # MIGRATION(sshd-markers): legacy END markers.
+        if ($line -match "^\s*#\s*END (MESHDECK|TWO-PC-BRIDGE)(-MATCH)?\s*$") {
+            $inManagedBlock = $false
+            continue
+        }
+        if ($inManagedBlock) {
+            if ($line -match "^\s*AllowUsers\s+(.+?)\s*$") {
+                foreach ($u in ($matches[1] -split "\s+")) {
+                    if ($u) { $existingUsers.Add($u) }
+                }
+            }
+            continue
+        }
+        # MIGRATION(sshd-markers): rename the legacy comment prefix to the MeshDeck one.
+        if ($line -match "^(\s*)#\s*\[managed by two-pc-bridge\]\s?(.*)$") {
+            $line = "$($matches[1])# [managed by meshdeck] $($matches[2])"
+        }
+        $filtered.Add($line)
+    }
+    return [PSCustomObject]@{
+        Filtered           = $filtered.ToArray()
+        ExistingAllowUsers = $existingUsers.ToArray()
+    }
+}
+
+function Get-SshdAllowUsers {
+    # Spec 2.6 (B-1): current user + AllowUsers already in the managed block + every hosts.json user.
+    # Case-insensitive de-duplication keeping first-seen order. Invalid names are dropped with a warning.
+    # Returns an empty array (= do not write AllowUsers) when the current user name itself is invalid.
+    param(
+        [string]$CurrentUser,
+        [string[]]$ExistingAllowUsers = @(),
+        [object]$HostsConfig = $null
+    )
+    $pattern = '^[A-Za-z0-9._-]{1,32}$'
+    if ([string]::IsNullOrWhiteSpace($CurrentUser) -or $CurrentUser -notmatch $pattern) {
+        Write-Warn "Current user name '$CurrentUser' does not match $pattern; AllowUsers will NOT be written (avoids locking everyone out)."
+        return @()
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $candidates.Add($CurrentUser)
+    foreach ($u in @($ExistingAllowUsers)) { $candidates.Add([string]$u) }
+    if ($null -ne $HostsConfig) {
+        foreach ($h in @(Get-NormalizedHosts -Hosts $HostsConfig)) {
+            $candidates.Add([string]$h.User)
+        }
+    }
+    $result = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($u in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($u)) { continue }
+        $u = $u.Trim()
+        if ($u -notmatch $pattern) {
+            Write-Warn "Ignoring invalid AllowUsers entry '$u' (must match $pattern)."
+            continue
+        }
+        $key = $u.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $result.Add($u)
+    }
+    return $result.ToArray()
+}
+
+function Get-UpdatedUserPath {
+    # Spec 6.1 / MIGRATION(user-path): drop User PATH entries ending in \PCsetup\bridge and make sure the current root is present.
+    param(
+        [string]$UserPath,
+        [Parameter(Mandatory = $true)][string]$BridgeRoot
+    )
+    $normalizedRoot = $BridgeRoot.TrimEnd("\")
+    $kept = New-Object System.Collections.Generic.List[string]
+    $removed = New-Object System.Collections.Generic.List[string]
+    $hasRoot = $false
+    if (-not [string]::IsNullOrWhiteSpace($UserPath)) {
+        foreach ($entry in ($UserPath -split ";")) {
+            if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+            $trimmed = $entry.Trim().TrimEnd("\")
+            if ($trimmed -ieq $normalizedRoot) {
+                $hasRoot = $true
+                $kept.Add($entry)
+                continue
+            }
+            # MIGRATION(user-path): legacy bridge directory (...\PCsetup\bridge).
+            if ($trimmed -like "*\PCsetup\bridge") {
+                $removed.Add($entry)
+                continue
+            }
+            $kept.Add($entry)
+        }
+    }
+    if (-not $hasRoot) { $kept.Add($normalizedRoot) }
+    return [PSCustomObject]@{
+        Path    = ($kept.ToArray() -join ";")
+        Removed = $removed.ToArray()
+        Added   = (-not $hasRoot)
+    }
+}
+
+function Update-AgentRunnerTask {
+    # Spec 6.1 (M-5): unregister the legacy runner task, then register the task from this root's runner.
+    param([Parameter(Mandatory = $true)][string]$BridgeRoot)
+    # MIGRATION(runner-task): legacy scheduled task name.
+    $legacyTaskName = "TwoPC-Bridge-AgentRunner"
+    $legacyTask = Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue
+    if ($null -ne $legacyTask) {
+        try {
+            Unregister-ScheduledTask -TaskName $legacyTaskName -Confirm:$false -ErrorAction Stop
+            Write-Ok "Unregistered legacy scheduled task '$legacyTaskName'."
+        } catch {
+            Write-Warn "Could not unregister legacy scheduled task '$legacyTaskName': $($_.Exception.Message)"
+        }
+    }
+    $runnerScript = Join-Path $BridgeRoot "runner\agent-runner.ps1"
+    if (-not (Test-Path -LiteralPath $runnerScript -PathType Leaf)) {
+        Write-Info "runner\agent-runner.ps1 not found under $BridgeRoot; skipped runner task registration."
+        return
+    }
+    $runnerOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runnerScript -InstallTask 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0) {
+        Write-Ok "Registered agent runner task from $runnerScript."
+    } else {
+        Write-Warn "agent-runner.ps1 -InstallTask exited with code $LASTEXITCODE."
+    }
+    if ($runnerOut) {
+        foreach ($line in ($runnerOut -split "`r?`n")) { Write-Info "  $line" }
+    }
+}
+
+# Validate RustDesk password early if provided via parameter or environment variable
+$effectiveRustDeskPassword = Get-EffectiveRustDeskPassword -Explicit $RustDeskPassword
 if (-not [string]::IsNullOrEmpty($effectiveRustDeskPassword) -and ($effectiveRustDeskPassword -notmatch '^[A-Za-z0-9]{12,64}$')) {
     Write-Host "ERROR: RustDesk password must match ^[A-Za-z0-9]{12,64}$ (12-64 ASCII alphanumeric characters)." -ForegroundColor Red
     exit 1
@@ -341,6 +698,7 @@ $hostsPath = Join-Path $bridgeRoot "config\hosts.json"
 if ($RepairRustDesk) {
     Write-Step "Repair mode: RustDesk Direct IP + Firewall + Verification"
     $ok = Repair-RustDeskDirectIp -Strict -Password $effectiveRustDeskPassword
+    Remove-LegacyFirewallRules -RustDeskOnly
     Configure-RustDeskFirewall
     if ($ok) {
         Write-Host ""
@@ -353,33 +711,60 @@ if ($RepairRustDesk) {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Step 0: Migrate configuration (hosts.json hand-over, hub-host merge, host ID)
+# ---------------------------------------------------------------------------
+Write-Step "Step 0: Preparing configuration and host ID"
+$legacyRoots = Get-LegacyRootCandidates
+$copiedFrom = Copy-LegacyHostsJson -BridgeRoot $bridgeRoot -Candidates $legacyRoots
+if ($copiedFrom) {
+    Write-Ok "Copied hosts.json from legacy install: $copiedFrom"
+}
+if (Merge-HubHostJson -BridgeRoot $bridgeRoot) {
+    Write-Ok "Merged config\hub-host.json into config\hosts.json."
+}
+
 if (-not (Test-Path -LiteralPath $hostsPath)) {
     Write-Host "ERROR: hosts.json not found at $hostsPath" -ForegroundColor Red
     exit 1
 }
 
-$hostsConfig = Get-Content -LiteralPath $hostsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-
-# Auto-detect role if not specified
-if (-not $Role) {
-    $computerName = $env:COMPUTERNAME
-    if ($hostsConfig.hosts.'new-pc'.hostname -ieq $computerName) {
-        $Role = "new"
-    } elseif ($hostsConfig.hosts.'old-pc'.hostname -ieq $computerName) {
-        $Role = "old"
-    } else {
-        Write-Host "ERROR: Could not auto-detect -Role for computer '$computerName'. Please specify -Role new or -Role old." -ForegroundColor Red
-        exit 1
-    }
-    Write-Info "Auto-detected role '$Role' from hostname '$computerName'."
+try {
+    $hostsConfig = [System.IO.File]::ReadAllText($hostsPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+} catch {
+    Write-Host "ERROR: Could not parse $hostsPath ($($_.Exception.Message))" -ForegroundColor Red
+    exit 1
 }
 
-$selfHostKey = if ($Role -eq "new") { "new-pc" } else { "old-pc" }
-$selfHost = $hostsConfig.hosts.$selfHostKey
-$allowedUsers = @($hostsConfig.hosts.PSObject.Properties | ForEach-Object { [string]$_.Value.user } | Where-Object { $_ } | Select-Object -Unique)
+$HostId = Resolve-SelfHostId -Explicit $HostId -BridgeRoot $bridgeRoot -Config $hostsConfig
+if ([string]::IsNullOrWhiteSpace($HostId)) {
+    Write-Host "ERROR: Could not resolve this PC's host ID (computer '$env:COMPUTERNAME'). Specify -HostId <id> (e.g. -HostId win-peer)." -ForegroundColor Red
+    exit 2
+}
+if ($HostId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
+    Write-Host "ERROR: Invalid -HostId '$HostId' (letters, digits, '.', '_', '-' only)." -ForegroundColor Red
+    exit 2
+}
+$selfJsonPath = Write-SelfJson -BridgeRoot $bridgeRoot -HostId $HostId
+Write-Ok "Wrote $selfJsonPath (hostId '$HostId')."
+
+foreach ($notice in (Get-LegacyRootNotices -BridgeRoot $bridgeRoot -Candidates $legacyRoots)) {
+    Write-Info $notice
+}
+
+$hubInfo = Get-HubHost -Config $hostsConfig
+$isHub = (-not [string]::IsNullOrWhiteSpace($hubInfo.HubId)) -and ($hubInfo.HubId -ieq $HostId)
+if ($hubInfo.Status -eq "legacy" -or $hubInfo.Status -eq "none" -or $hubInfo.Status -eq "ambiguous") {
+    Write-Warn $hubInfo.Message
+}
+$selfEntry = $null
+foreach ($h in @(Get-NormalizedHosts -Hosts $hostsConfig)) {
+    if ($h.Name -ieq $HostId) { $selfEntry = $h; break }
+}
+$selfHostname = if ($null -ne $selfEntry) { $selfEntry.Hostname } else { $env:COMPUTERNAME }
 
 Write-Host "MeshDeck Installer" -ForegroundColor Cyan
-Write-Host "Role: $Role ($($selfHost.hostname)) | BridgeRoot: $bridgeRoot"
+Write-Host "HostId: $HostId ($selfHostname) | Hub: $(if ($isHub) { 'yes' } else { 'no' }) | BridgeRoot: $bridgeRoot"
 
 # ---------------------------------------------------------------------------
 # Step 1: Set active network adapter profile to Private
@@ -565,7 +950,7 @@ if ($SkipWinget) {
         Write-Info "Checking GitHub releases for latest RustDesk Windows x86_64 installer..."
         try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            $headers = @{ "User-Agent" = "PC-Bridge-Installer" }
+            $headers = @{ "User-Agent" = "MeshDeck-Installer" }
             $release = Invoke-RestMethod -Uri "https://api.github.com/repos/rustdesk/rustdesk/releases/latest" -Headers $headers -TimeoutSec 20
             $msiAsset = $release.assets | Where-Object { $_.name -match "^rustdesk-.*-x86_64\.msi$" } | Select-Object -First 1
             $exeAsset = $release.assets | Where-Object { $_.name -match "^rustdesk-.*-x86_64\.exe$" } | Select-Object -First 1
@@ -673,22 +1058,10 @@ if ($pwshExists) {
     }
 }
 
-# Remove previously managed blocks
-$filteredLines = New-Object System.Collections.Generic.List[string]
-$inManagedBlock = $false
-foreach ($line in $lines) {
-    if ($line -match "^\s*#\s*BEGIN TWO-PC-BRIDGE(-MATCH)?\s*$") {
-        $inManagedBlock = $true
-        continue
-    }
-    if ($line -match "^\s*#\s*END TWO-PC-BRIDGE(-MATCH)?\s*$") {
-        $inManagedBlock = $false
-        continue
-    }
-    if (-not $inManagedBlock) {
-        $filteredLines.Add($line)
-    }
-}
+# Remove previously managed blocks (MeshDeck and legacy markers) and collect their AllowUsers
+$managedSplit = Split-SshdManagedBlocks -Lines $lines
+$filteredLines = @($managedSplit.Filtered)
+$allowedUsers = @(Get-SshdAllowUsers -CurrentUser $env:USERNAME -ExistingAllowUsers @($managedSplit.ExistingAllowUsers) -HostsConfig $hostsConfig)
 
 # Separate lines before the first Match block (global) and from the first Match block onward
 $globalLines = New-Object System.Collections.Generic.List[string]
@@ -717,7 +1090,7 @@ foreach ($line in $filteredLines) {
         # Comment out conflicting active global directives that our managed block controls
         if ($line -match "^\s*(PubkeyAuthentication|PermitEmptyPasswords|AllowUsers|PasswordAuthentication)\s+" -or
             $line -match "^\s*Subsystem\s+powershell\s+") {
-            $globalLines.Add("# [managed by two-pc-bridge] $line")
+            $globalLines.Add("# [managed by meshdeck] $line")
         } else {
             $globalLines.Add($line)
         }
@@ -736,11 +1109,12 @@ while ($matchLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($matchLines[$ma
 }
 
 $managedGlobal = New-Object System.Collections.Generic.List[string]
-$managedGlobal.Add("# BEGIN TWO-PC-BRIDGE")
+$managedGlobal.Add("# BEGIN MESHDECK")
 $managedGlobal.Add("PubkeyAuthentication yes")
 $managedGlobal.Add("PermitEmptyPasswords no")
 if ($allowedUsers.Count -gt 0) {
     $managedGlobal.Add("AllowUsers $($allowedUsers -join ' ')")
+    Write-Ok "AllowUsers: $($allowedUsers -join ' ')"
 }
 if ($pwshExists) {
     $managedGlobal.Add("Subsystem powershell $pwshShortSpec -sshs -NoLogo")
@@ -757,7 +1131,7 @@ if ($LockDownSsh) {
     $managedGlobal.Add("PasswordAuthentication yes")
     Write-Warn "PasswordAuthentication left enabled ('yes'). Verify key auth, then re-run with -LockDownSsh."
 }
-$managedGlobal.Add("# END TWO-PC-BRIDGE")
+$managedGlobal.Add("# END MESHDECK")
 
 # Assemble final sshd_config: managed global block FIRST (first match wins, above any Match block),
 # then existing global lines, then existing Match blocks, then administrators Match block if missing.
@@ -774,10 +1148,10 @@ if ($matchLines.Count -gt 0) {
 
 if (-not ($hasAdminMatch -and $hasAdminAuthKeys)) {
     $outputLines.Add("")
-    $outputLines.Add("# BEGIN TWO-PC-BRIDGE-MATCH")
+    $outputLines.Add("# BEGIN MESHDECK-MATCH")
     $outputLines.Add("Match Group administrators")
     $outputLines.Add("       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys")
-    $outputLines.Add("# END TWO-PC-BRIDGE-MATCH")
+    $outputLines.Add("# END MESHDECK-MATCH")
     Write-Ok "Added Match Group administrators block at end of sshd_config."
 } else {
     Write-Ok "Preserved existing Match Group administrators block."
@@ -832,15 +1206,34 @@ Ensure-FirewallRule `
     -LocalPort 22 `
     -RemoteAddress $allowedRemote
 
+Remove-LegacyFirewallRules
 Configure-RustDeskFirewall
 
-Ensure-FirewallRule `
-    -Name "TwoPC-Bridge-Dashboard-8766" `
-    -DisplayName "Two-PC Bridge Dashboard (TCP 8766)" `
-    -Description "Inbound web dashboard access restricted to LAN and Tailscale." `
-    -Protocol "TCP" `
-    -LocalPort 8766 `
-    -RemoteAddress $allowedRemote
+# Dashboard inbound rule only on the hub (spec 6.1, U-10). Peers lose any stale rule.
+$dashboardRuleName = "MeshDeck-Dashboard-8766"
+if ($isHub) {
+    $dashboardPort = Get-HubDashboardPort -Hub $hubInfo.Hub
+    Ensure-FirewallRule `
+        -Name $dashboardRuleName `
+        -DisplayName "MeshDeck Dashboard (TCP $dashboardPort)" `
+        -Description "Inbound web dashboard access restricted to LAN and Tailscale." `
+        -Protocol "TCP" `
+        -LocalPort $dashboardPort `
+        -RemoteAddress $allowedRemote
+} else {
+    if ($null -ne (Get-NetFirewallRule -Name $dashboardRuleName -ErrorAction SilentlyContinue)) {
+        Remove-NetFirewallRule -Name $dashboardRuleName -ErrorAction SilentlyContinue
+        Write-Ok "Removed '$dashboardRuleName' (this PC is not the hub)."
+    } else {
+        Write-Info "Skipped dashboard firewall rule (this PC is not the hub)."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Step 6b: Agent runner scheduled task (replace legacy task, spec 6.1 M-5)
+# ---------------------------------------------------------------------------
+Write-Step "Step 6b: Updating agent runner scheduled task"
+Update-AgentRunnerTask -BridgeRoot $bridgeRoot
 
 # ---------------------------------------------------------------------------
 # Step 7: Power settings and WoL inspection
@@ -893,22 +1286,14 @@ if (-not $foundWol) {
 Write-Step "Step 8: Ensuring bridge directory is in User PATH"
 $normalizedBridge = $bridgeRoot.TrimEnd("\")
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-$userEntries = @()
-if (-not [string]::IsNullOrWhiteSpace($userPath)) {
-    $userEntries = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+$pathUpdate = Get-UpdatedUserPath -UserPath $userPath -BridgeRoot $normalizedBridge
+foreach ($removedEntry in @($pathUpdate.Removed)) {
+    Write-Ok "Removed legacy entry '$removedEntry' from User PATH."
 }
-
-$inUserPath = $false
-foreach ($entry in $userEntries) {
-    if ($entry.Trim().TrimEnd("\") -ieq $normalizedBridge) {
-        $inUserPath = $true
-        break
-    }
+if ($pathUpdate.Added -or @($pathUpdate.Removed).Count -gt 0) {
+    [Environment]::SetEnvironmentVariable("Path", $pathUpdate.Path, "User")
 }
-
-if (-not $inUserPath) {
-    $newUserPath = (@($userEntries) + @($normalizedBridge)) -join ";"
-    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+if ($pathUpdate.Added) {
     Write-Ok "Added '$normalizedBridge' to User PATH."
 } else {
     Write-Ok "'$normalizedBridge' is already in User PATH."
@@ -969,12 +1354,12 @@ if ($sshdPendingReboot) {
     Write-Host "=====================================================================" -ForegroundColor Yellow
     Write-Host "ACTION REQUIRED: REBOOT THIS PC to finish installing OpenSSH Server." -ForegroundColor Yellow
     Write-Host "After reboot, run in Administrator PowerShell:" -ForegroundColor Yellow
-    Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Role $Role -SkipWinget" -ForegroundColor Yellow
+    Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -HostId $HostId -SkipWinget" -ForegroundColor Yellow
     Write-Host "=====================================================================" -ForegroundColor Yellow
 } else {
-    Write-Host "Install-Bridge.ps1 completed for role '$Role'." -ForegroundColor Green
+    Write-Host "Install-Bridge.ps1 completed for host '$HostId'." -ForegroundColor Green
     if (-not $LockDownSsh) {
-        Write-Host "Next steps: Run Register-PeerKey.ps1 on both PCs, verify SSH key auth, then re-run Install-Bridge.ps1 -Role $Role -LockDownSsh." -ForegroundColor Yellow
+        Write-Host "Next steps: Run Register-PeerKey.ps1 -HostId $HostId, verify SSH key auth from the hub, then re-run Install-Bridge.ps1 -HostId $HostId -LockDownSsh." -ForegroundColor Yellow
     }
 }
 exit 0
