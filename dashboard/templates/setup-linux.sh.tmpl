@@ -12,8 +12,8 @@ PC_SH="$DEST_ROOT/pc.sh"
 HUB_PUBKEY="$DEST_ROOT/hub.pub"
 
 # Spec 3.4-9 / 6.1 (M-6): refuse to extract when the destination overlaps the legacy repository.
-# MIGRATION(legacy-root): legacy Linux roots, remove once every peer has migrated.
 dest_norm="${DEST_ROOT%/}"
+# MIGRATION(legacy-root): legacy Linux roots, remove once every peer has migrated.
 for legacy in "$HOME/PCsetup" "$HOME/PCsetup/bridge"; do
     leg_norm="${legacy%/}"
     if [ "$dest_norm" = "$leg_norm" ] || [ "${dest_norm#"$leg_norm"/}" != "$dest_norm" ] || [ "${leg_norm#"$dest_norm"/}" != "$leg_norm" ]; then
@@ -103,7 +103,8 @@ if [ -n "$TARGET_HOST_ID" ]; then
     set -- --host-id "$TARGET_HOST_ID" "$@"
 fi
 echo "==> Running install-bridge.sh"
-bash "$INSTALL_SH" "$@"
+# stdin from /dev/null: under `curl | bash` the child would otherwise consume the rest of this script (mn-6).
+bash "$INSTALL_SH" "$@" </dev/null
 
 OWN_PUB="$HOME/.ssh/id_ed25519_bridge.pub"
 echo ""
