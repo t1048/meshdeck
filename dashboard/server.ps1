@@ -1,6 +1,9 @@
 ﻿param(
     [int]$Port = 8766,
-    [string]$BridgeRoot = ""
+    [string]$BridgeRoot = "",
+    # Optional ssh_config passed as `ssh -F` when delivering state/hub-link.json (tests point it at an empty file so no
+    # real peer is contacted). Empty = the user's normal ssh config (Register-PeerKey.ps1 aliases).
+    [string]$SshConfigFile = ""
 )
 
 Set-StrictMode -Version Latest
@@ -41,6 +44,8 @@ $SshPubKeyPattern = '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))\s+[A-Z
 $MaxEnrollBodyBytes = [long]16384 # 16 KiB
 $MaxActiveEnrollTokens = 10
 $MaxPendingHosts = 20
+# Spec 5.4 / 4.2-6: POST /api/messages body limit (checked from Content-Length before reading).
+$MaxMessageBodyBytes = [long]32768 # 32 KiB
 
 foreach ($d in @($DashboardDir, $StateDir, $KeysDir, $RunsDir, $ConfigDir, $OutgoingDir)) {
     if (-not (Test-Path -LiteralPath $d)) {
@@ -57,7 +62,7 @@ Import-Module $CapabilityModulePath -Force -DisableNameChecking
 # Dashboard modules and bootstrap templates are loaded relative to this script ($PSScriptRoot), not -BridgeRoot,
 # so a temporary -BridgeRoot (tests) needs no copy of them.
 $DashboardLibDir = Join-Path $PSScriptRoot "lib"
-foreach ($modName in @("Common.psm1", "EnrollTokens.psm1", "SetupPackage.psm1")) {
+foreach ($modName in @("Common.psm1", "EnrollTokens.psm1", "SetupPackage.psm1", "Messages.psm1")) {
     $modPath = Join-Path $DashboardLibDir $modName
     if (-not (Test-Path -LiteralPath $modPath -PathType Leaf)) {
         throw "Dashboard module not found: $modPath"
@@ -67,6 +72,8 @@ foreach ($modName in @("Common.psm1", "EnrollTokens.psm1", "SetupPackage.psm1"))
 $DashboardModuleLogger = { param([string]$Message) Write-DashboardLog $Message }
 Initialize-EnrollTokenStore -StorePath $EnrollTokensFile -Logger $DashboardModuleLogger
 Initialize-SetupPackage -BridgeRoot $BridgeRoot -OutgoingDir $OutgoingDir -SetupZipFile $SetupZipFile -HostsFile $HostsFile -HubPubKeyFile $HubPubKeyFile -Port $Port -HostIdPattern $NewHostIdPattern -Logger $DashboardModuleLogger
+# Spec 5.2 / 5.6: messages.jsonl (startup scan of every line, M-9) and msg-tokens.json live in dashboard/lib/Messages.psm1.
+Initialize-MessageStore -StateDir $StateDir -Logger $DashboardModuleLogger -SshConfigFile $SshConfigFile
 
 function Write-DashboardLog {
     param([string]$Message)
@@ -384,30 +391,66 @@ function Test-HostIdExists {
 }
 
 function Remove-HostMessageToken {
-    # Spec 1.5: drop the removed host's message token (state/msg-tokens.json, format of messaging.md 5.6) when the file exists.
+    # Spec 1.5 / AC-41: drop the removed host's message token (state/msg-tokens.json, dashboard/lib/Messages.psm1).
     param([Parameter(Mandatory = $true)][string]$HostId)
-    if (-not (Test-Path -LiteralPath $MsgTokensFile -PathType Leaf)) { return $false }
-    $tmpPath = ""
     try {
-        $raw = [System.IO.File]::ReadAllText($MsgTokensFile, $Utf8NoBom)
-        if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
-        $parsed = $raw | ConvertFrom-Json
-        $hostsObj = Get-PropVal -Obj $parsed -Name "hosts" -Default $null
-        if ($null -eq $hostsObj -or $null -eq $hostsObj.PSObject.Properties[$HostId]) { return $false }
-        $hostsObj.PSObject.Properties.Remove($HostId)
-        $json = ConvertTo-Json -InputObject $parsed -Depth 12
-        $tmpPath = Join-Path $StateDir (".msg-tokens-" + [guid]::NewGuid().ToString("N") + ".tmp")
-        [System.IO.File]::WriteAllText($tmpPath, $json + "`r`n", $Utf8NoBom)
-        # [NullString]::Value: a plain $null would be passed to .NET as "" and fail (no backup file wanted).
-        [System.IO.File]::Replace($tmpPath, $MsgTokensFile, [NullString]::Value)
-        return $true
+        return [bool](Remove-MessageTokenForHost -HostId $HostId)
     } catch {
         Write-DashboardLog "WARN: failed to remove message token for '$HostId': $($_.Exception.Message)"
-        if (-not [string]::IsNullOrEmpty($tmpPath) -and (Test-Path -LiteralPath $tmpPath -PathType Leaf)) {
-            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
-        }
         return $false
     }
+}
+
+function Get-MessageHubInfo {
+    # Spec 5.6: hub fields written to the peer's hub-link.json and the base URL of the manual login command.
+    param($HubResult)
+    $hub = $HubResult.Hub
+    $hubLan = ""
+    $hubTs = ""
+    if ($null -ne $hub) {
+        $hubLan = ([string]$hub.LanIp).Trim()
+        $hubTs = ([string]$hub.TailscaleHost).Trim()
+        if ([string]::IsNullOrWhiteSpace($hubTs)) { $hubTs = ([string]$hub.TailscaleIp).Trim() }
+    }
+    $bases = Get-HubCommandBases -HubResult $HubResult
+    $baseUrl = if (-not [string]::IsNullOrWhiteSpace($bases.Lan)) { $bases.Lan } elseif (-not [string]::IsNullOrWhiteSpace($bases.Tailscale)) { $bases.Tailscale } else { "http://" + (Get-NetworkInfo -HubResult $HubResult).LanIp + ":$Port" }
+    return @{ HubId = [string]$HubResult.HubId; HubLan = $hubLan; HubTailscale = $hubTs; Port = $Port; BaseUrl = $baseUrl }
+}
+
+function Invoke-HostMessageTokenIssue {
+    # Spec 5.6: issue + deliver for a host entry of hosts.json. Never throws; failures come back as msgTokenDelivered:false.
+    param([string]$HostId, $HostEntry, $HubResult)
+    try {
+        $plat = ([string](Get-PropVal -Obj $HostEntry -Name "platform" -Default "linux")).Trim().ToLowerInvariant()
+        $bp = [string](Get-PropVal -Obj $HostEntry -Name "bridgePath" -Default "")
+        return (Invoke-MessageTokenIssue -HostId $HostId -Platform $plat -BridgePath $bp -Hub (Get-MessageHubInfo -HubResult $HubResult))
+    } catch {
+        Write-DashboardLog "WARN: message token issue for '$HostId' failed: $($_.Exception.Message)"
+        return [ordered]@{ msgTokenDelivered = $false; error = "msg_token_issue_failed" }
+    }
+}
+
+function Close-ClientGracefully {
+    # A2 RST fix: closing a socket with unread request bytes makes Windows send RST, and the client loses the response
+    # (early 401/403/413 replies before the body is read). Send FIN first, then drain what the client still sends
+    # (capped at 2 MiB / ~1 s), then close.
+    param([System.Net.Sockets.TcpClient]$Client)
+    if ($null -eq $Client) { return }
+    try {
+        $sock = $Client.Client
+        if ($null -ne $sock -and $sock.Connected) {
+            try { $sock.Shutdown([System.Net.Sockets.SocketShutdown]::Send) } catch { }
+            $sock.ReceiveTimeout = 1000
+            $buf = New-Object byte[] 65536
+            $total = 0
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($total -lt 2097152 -and $sw.ElapsedMilliseconds -lt 2000) {
+                $n = $sock.Receive($buf)
+                if ($n -le 0) { break }
+                $total += $n
+            }
+        }
+    } catch { }
 }
 
 function Convert-HostObjectToOrdered {
@@ -831,6 +874,8 @@ $script:RouteMethods = @{
     "/api/runs/start" = @("POST")
     "/api/enroll-tokens" = @("GET", "POST")
     "/api/enroll-tokens/revoke" = @("POST")
+    "/api/messages" = @("GET", "POST")
+    "/api/hosts/msg-token" = @("POST")
 }
 
 function Get-RouteAllowedMethods {
@@ -1075,9 +1120,11 @@ function Send-JsonResponse {
     param(
         [System.IO.Stream]$Stream,
         [int]$StatusCode,
-        $Data
+        $Data,
+        # Spec 5.3 (m-15): message responses use -Depth 12; everything else keeps 8.
+        [int]$Depth = 8
     )
-    $json = ConvertTo-Json -InputObject $Data -Depth 8
+    $json = ConvertTo-Json -InputObject $Data -Depth $Depth
     $bytes = $Utf8NoBom.GetBytes($json)
     Send-HttpResponse -Stream $Stream -StatusCode $StatusCode -ContentType "application/json; charset=utf-8" -BodyBytes $bytes
 }
@@ -2280,11 +2327,14 @@ try {
 
                 $sshSynced = Invoke-SyncSshConfig
                 Save-PendingHostsList -Items $remaining.ToArray()
+                # Spec 5.6 (M-8): issue the message token and deliver hub-link.json after the ssh config sync
+                # (together up to ~30 s; other requests wait, U-07).
+                $msgIssue = Invoke-HostMessageTokenIssue -HostId $finalId -HostEntry $entry -HubResult $hubRes
 
                 $updatedHosts = @(Get-HostsStatusList -Authorized $authorized)
                 $updatedPending = @(Get-PendingHostsForResponse -Authorized $authorized)
-                Write-DashboardLog "Approved pendingId=$pendingId as host '$finalId' (platform=$platform, sshSynced=$sshSynced) from $remoteIpStr"
-                Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
+                Write-DashboardLog "Approved pendingId=$pendingId as host '$finalId' (platform=$platform, sshSynced=$sshSynced, msgTokenDelivered=$($msgIssue["msgTokenDelivered"])) from $remoteIpStr"
+                $approveOut = [ordered]@{
                     ok = $true
                     id = $finalId
                     platform = $platform
@@ -2292,7 +2342,67 @@ try {
                     pendingHosts = @($updatedPending)
                     registerCommand = $regCmd
                     sshConfigSynced = $sshSynced
-                })
+                }
+                foreach ($mk in @($msgIssue.Keys)) { $approveOut[$mk] = $msgIssue[$mk] }
+                Send-JsonResponse -Stream $stream -StatusCode 200 -Data $approveOut
+            }
+            elseif ($path -eq "/api/messages") {
+                # Spec 5.3 / 5.4 (#29 / #30): management or message token. The logic lives in dashboard/lib/Messages.psm1.
+                # The server is single-threaded (one request at a time), so appends need no locking.
+                $msgAuth = Resolve-MessageAuth -Headers $req.Headers -AdminAuthorized $authorized
+                if ($msgAuth.Kind -eq "invalid") {
+                    Write-DashboardLog "Rejected $method /api/messages (token_invalid) from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -Data (New-ErrorBody -Code "token_invalid" -Message "メッセージトークンが無効です（再発行してください）")
+                    continue
+                }
+                if ($msgAuth.Kind -ne "admin" -and $msgAuth.Kind -ne "msg") {
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
+                    continue
+                }
+                if ($method -eq "GET") {
+                    $msgRes = Invoke-MessagesGet -Query $query -Auth $msgAuth
+                } else {
+                    $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers -MaxBytes $MaxMessageBodyBytes
+                    if (-not $parsedReq.ok) {
+                        $errCode = switch ([int]$parsedReq.status) { 413 { "payload_too_large" } 411 { "length_required" } default { "invalid_json" } }
+                        Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data (New-ErrorBody -Code $errCode -Message $parsedReq.error)
+                        continue
+                    }
+                    $msgRes = Invoke-MessagesPost -Body $parsedReq.body -Auth $msgAuth -HostsMap (Read-HostsMapOrdered) -HubId ([string]$hubRes.HubId) -SenderIp $remoteIpStr
+                }
+                Send-JsonResponse -Stream $stream -StatusCode ([int]$msgRes.Status) -Data $msgRes.Data -Depth 12
+            }
+            elseif ($method -eq "POST" -and $path -eq "/api/hosts/msg-token") {
+                # Spec 5.6 (#31): re-issue a host's message token (the old one stops working) and deliver it.
+                if (-not $authorized) {
+                    Write-DashboardLog "Unauthorized POST /api/hosts/msg-token from $remoteIpStr"
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
+                    continue
+                }
+                $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers
+                if (-not $parsedReq.ok) {
+                    Send-JsonResponse -Stream $stream -StatusCode $parsedReq.status -Data ([ordered]@{ ok = $false; error = $parsedReq.error })
+                    continue
+                }
+                $targetId = ([string](Get-PropVal -Obj $parsedReq.body -Name "id" -Default "")).Trim().ToLowerInvariant()
+                if ([string]::IsNullOrWhiteSpace($targetId) -or $targetId -notmatch $HostIdPattern) {
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data ([ordered]@{ ok = $false; error = "invalid id" })
+                    continue
+                }
+                if (-not [string]::IsNullOrWhiteSpace([string]$hubRes.HubId) -and [string]::Equals($targetId, [string]$hubRes.HubId, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 400 -Data (New-ErrorBody -Code "id_is_hub" -Message "ハブ自身にはメッセージトークンを発行しません（ハブ上の CLI は管理トークンを使います）")
+                    continue
+                }
+                $hostsMap = Read-HostsMapOrdered
+                if (-not $hostsMap.Contains($targetId)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 404 -Data ([ordered]@{ ok = $false; error = "host not found" })
+                    continue
+                }
+                $msgIssue = Invoke-HostMessageTokenIssue -HostId $targetId -HostEntry $hostsMap[$targetId] -HubResult $hubRes
+                Write-DashboardLog "Re-issued message token for '$targetId' (delivered=$($msgIssue["msgTokenDelivered"])) from $remoteIpStr"
+                $issueOut = [ordered]@{ ok = $true; id = $targetId }
+                foreach ($mk in @($msgIssue.Keys)) { $issueOut[$mk] = $msgIssue[$mk] }
+                Send-JsonResponse -Stream $stream -StatusCode 200 -Data $issueOut
             }
             elseif ($method -eq "POST" -and $path -eq "/api/pending/dismiss") {
                 if (-not $authorized) {
@@ -3206,6 +3316,7 @@ try {
             } catch { }
         } finally {
             if ($null -ne $client) {
+                Close-ClientGracefully -Client $client
                 try { $client.Close() } catch { }
                 try { $client.Dispose() } catch { }
             }
