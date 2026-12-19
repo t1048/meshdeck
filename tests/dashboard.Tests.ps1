@@ -839,8 +839,8 @@ try {
 
         $zipPath = Join-Path (Join-Path (Join-Path $tmpRoot 'state') 'dist') 'meshdeck-setup.zip'
         Assert-True (Test-Path -LiteralPath $zipPath -PathType Leaf) 'meshdeck-setup.zip created'
-        # Backdate zip timestamp by 10 seconds to simulate stale zip
-        $staleTime = (Get-Date).AddSeconds(-10)
+        # Backdate zip timestamp well before fixture files to simulate stale zip
+        $staleTime = (Get-Date).AddDays(-1)
         (Get-Item -LiteralPath $zipPath).LastWriteTime = $staleTime
         $beforeUtc = (Get-Item -LiteralPath $zipPath).LastWriteTimeUtc
         $beforeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
