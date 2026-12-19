@@ -1018,8 +1018,13 @@ function Get-AllCapabilities {
                     $remoteModCandidates += (Join-Path (Join-Path $entry.BridgePath 'lib') 'Capability.psm1')
                 }
                 if (-not [string]::IsNullOrWhiteSpace($entry.RepoPath)) {
+                    $remoteModCandidates += (Join-Path (Join-Path $entry.RepoPath 'lib') 'Capability.psm1')
+                    # legacy layout (bridge\ subfolder)
                     $remoteModCandidates += (Join-Path (Join-Path (Join-Path $entry.RepoPath 'bridge') 'lib') 'Capability.psm1')
                 }
+                $remoteModCandidates += '$env:USERPROFILE\Documents\PCsetup\lib\Capability.psm1'
+                $remoteModCandidates += '$env:USERPROFILE\Documents\meshdeck\lib\Capability.psm1'
+                # legacy layout (bridge\ subfolder)
                 $remoteModCandidates += '$env:USERPROFILE\Documents\PCsetup\bridge\lib\Capability.psm1'
                 $remoteModCandidates += '$env:USERPROFILE\Documents\meshdeck\bridge\lib\Capability.psm1'
 

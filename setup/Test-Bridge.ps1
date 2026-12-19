@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Verifies local setup and optional peer connectivity for the two-PC
-    coordination bridge.
+    Verifies local setup and optional peer connectivity for a MeshDeck
+    node.
 
 .PARAMETER Local
     Run local checks on this machine. Enabled by default when -Peer is omitted.
@@ -461,7 +461,7 @@ if ($Peer) {
             Write-Pass "Peer RustDesk TCP 21118 ($Peer)" "Reachable at ${peerAddr}:21118"
         } else {
             $fixHint = if ($peerPlatform -eq "linux") {
-                "run 'bash ~/PCsetup/bridge/setup/install-bridge.sh --repair-rustdesk' on peer"
+                "run 'bash ~/PCsetup/setup/install-bridge.sh --repair-rustdesk' on peer (legacy layout: ~/PCsetup/bridge/setup/install-bridge.sh)"
             } else {
                 "run 'Install-Bridge.ps1 -RepairRustDesk' as Admin on peer"
             }
@@ -504,7 +504,7 @@ echo "LOGIND=$(grep -h '^HandleLidSwitchExternalPower=' /etc/systemd/logind.conf
             }
         }
 
-        # 4c. Peer RustDesk permanent password state (bridge/state/rustdesk-passwords.json)
+        # 4c. Peer RustDesk permanent password state (state/rustdesk-passwords.json)
         $rdPwStatePath = Join-Path $bridgeRoot "state\rustdesk-passwords.json"
         if (-not (Test-Path -LiteralPath $rdPwStatePath)) {
             Write-Warn "Peer RustDesk password ($peerHostId)" "State file not found: $rdPwStatePath (run 'pc gui-pw setup $peerHostId')"

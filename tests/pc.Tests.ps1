@@ -93,7 +93,7 @@ Invoke-TestCase -Name 'Get-BridgeHosts loads new-pc and old-pc with users/IPs/MA
         Assert-True ($null -ne $oldPc.PSObject.Properties['Mac']) 'old-pc mac property missing'
     }
     else {
-        Write-Output "  [INFO] bridge/config/hosts.json not present yet; verifying with temp fixture"
+        Write-Output "  [INFO] config/hosts.json not present yet; verifying with temp fixture"
         $tmpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("bridge-hosts-test-" + [Guid]::NewGuid().ToString('N') + ".json")
         try {
             $fixture = New-MockHostsObject | ConvertTo-Json -Depth 4
@@ -424,7 +424,7 @@ Invoke-TestCase -Name 'pc.ps1 help exits 0 and mentions gui-pw subcommand' -Body
 Invoke-TestCase -Name 'pc.ps1 gui-pw list exits 0 and lists hosts without exposing passwords' -Body {
     $realHostsPath = Join-Path (Join-Path $script:BridgeRoot 'config') 'hosts.json'
     if (-not (Test-Path -LiteralPath $realHostsPath)) {
-        Write-Output "  [INFO] bridge/config/hosts.json not present; skipping gui-pw list host check"
+        Write-Output "  [INFO] config/hosts.json not present; skipping gui-pw list host check"
         return
     }
     $hostsObj = Get-BridgeHosts

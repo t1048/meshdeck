@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Idempotent installer for the two-PC coordination bridge (OpenSSH, firewall,
+    Idempotent MeshDeck node installer (OpenSSH, firewall,
     winget dependencies, PowerShell remoting, power settings, and PATH).
 
 .PARAMETER Role
@@ -378,7 +378,7 @@ $selfHostKey = if ($Role -eq "new") { "new-pc" } else { "old-pc" }
 $selfHost = $hostsConfig.hosts.$selfHostKey
 $allowedUsers = @($hostsConfig.hosts.PSObject.Properties | ForEach-Object { [string]$_.Value.user } | Where-Object { $_ } | Select-Object -Unique)
 
-Write-Host "PC Bridge Installer" -ForegroundColor Cyan
+Write-Host "MeshDeck Installer" -ForegroundColor Cyan
 Write-Host "Role: $Role ($($selfHost.hostname)) | BridgeRoot: $bridgeRoot"
 
 # ---------------------------------------------------------------------------

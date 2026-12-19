@@ -1,15 +1,13 @@
 # Local secrets & runtime configuration
-hub/token.txt
-hub/config.json
-bridge/dashboard/token.txt
-bridge/config/hosts.json
-bridge/state/rustdesk-passwords.json
-bridge/state/*.log
-OLD_PC_PROMPT.md
+config/hosts.json
+dashboard/token.txt
 
-# Local state & handoff artifacts
-bridge/state/
-handoff/
+# Local state (runs, keys, logs, rustdesk-passwords.json, dist/bridge-setup.zip)
+state/
+
+# Runner job queue on peers
+runner/queue/
+runner/done/
 
 # OS & temporary files
 .DS_Store

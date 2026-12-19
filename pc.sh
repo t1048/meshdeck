@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# PC Bridge CLI for Linux nodes (mirrors pc.ps1)
+# MeshDeck CLI for Linux nodes (mirrors pc.ps1)
 
 SCRIPT_PATH="$(readlink -f "$0")"
 BRIDGE_ROOT="$(dirname "$SCRIPT_PATH")"
@@ -10,7 +10,7 @@ RUSTDESK_PW_STORE="$BRIDGE_ROOT/state/rustdesk-passwords.json"
 
 print_help() {
     cat <<'EOF'
-PC Bridge CLI (pc.sh)
+MeshDeck CLI (pc.sh)
 
 Usage:
   pc status
@@ -28,14 +28,14 @@ Usage:
 
 Examples:
   pc status
-  pc sh new-pc -- hostname
-  pc push ./notes.txt new-pc:C:\Temp\notes.txt
-  pc pull new-pc:C:\Temp\notes.txt ./notes.txt
-  pc agent new-pc --engine claude --prompt "Summarize git status"
-  pc gui new-pc
-  pc gui-pw setup new-pc
+  pc sh hub-pc -- hostname
+  pc push ./notes.txt hub-pc:C:\Temp\notes.txt
+  pc pull hub-pc:C:\Temp\notes.txt ./notes.txt
+  pc agent hub-pc --engine claude --prompt "Summarize git status"
+  pc gui hub-pc
+  pc gui-pw setup hub-pc
   pc gui-pw list
-  pc wake new-pc
+  pc wake hub-pc
 EOF
 }
 
@@ -871,7 +871,7 @@ PYEOF
                 cur_user="$(id -un)"
                 if ! printf '%s\n' "$pw" | sudo -n /usr/local/bin/pc-bridge-set-rustdesk-pw "$cur_user"; then
                     echo "ERROR: Failed to configure local RustDesk password via /usr/local/bin/pc-bridge-set-rustdesk-pw." >&2
-                    echo "Run: bash ~/PCsetup/bridge/setup/install-bridge.sh --repair-rustdesk --allow-bridge-sudo" >&2
+                    echo "Run: bash \"$BRIDGE_ROOT/setup/install-bridge.sh\" --repair-rustdesk --allow-bridge-sudo" >&2
                     return 1
                 fi
             else
@@ -897,7 +897,8 @@ PYEOF
                     if ! printf '%s\n' "$pw" | ssh -o BatchMode=yes -o ConnectTimeout=8 "$alias" "$remote_cmd"; then
                         echo "ERROR: Failed to configure RustDesk password on Linux peer '$host_id'." >&2
                         echo "If the helper wrapper or sudoers rule is missing, run on peer:" >&2
-                        echo "  bash ~/PCsetup/bridge/setup/install-bridge.sh --repair-rustdesk --allow-bridge-sudo" >&2
+                        echo "  bash ~/PCsetup/setup/install-bridge.sh --repair-rustdesk --allow-bridge-sudo" >&2
+                        echo "  (legacy layout: ~/PCsetup/bridge/setup/install-bridge.sh)" >&2
                         return 1
                     fi
                 else

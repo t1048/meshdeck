@@ -10,7 +10,6 @@ if ([string]::IsNullOrWhiteSpace($BridgeRoot)) {
     $BridgeRoot = Split-Path -Parent $PSScriptRoot
 }
 $BridgeRoot = [System.IO.Path]::GetFullPath($BridgeRoot)
-$WorkspaceRoot = Split-Path -Parent $BridgeRoot
 $DashboardDir = Join-Path $BridgeRoot "dashboard"
 $StateDir = Join-Path $BridgeRoot "state"
 $KeysDir = Join-Path $StateDir "keys"
@@ -24,7 +23,7 @@ $TokenFile = Join-Path $DashboardDir "token.txt"
 $IndexFile = Join-Path $DashboardDir "index.html"
 $LegacyOldPcPubFile = Join-Path $StateDir "old-pc.pub"
 $NewPcPubFile = Join-Path (Join-Path $env:USERPROFILE ".ssh") "id_ed25519_bridge.pub"
-$OutgoingDir = Join-Path (Join-Path $WorkspaceRoot "handoff") "outgoing"
+$OutgoingDir = Join-Path $StateDir "dist"
 $SetupZipFile = Join-Path $OutgoingDir "bridge-setup.zip"
 $RegisterScriptPath = Join-Path (Join-Path $BridgeRoot "setup") "Register-PeerKey.ps1"
 $CapabilityModulePath = Join-Path (Join-Path $BridgeRoot "lib") "Capability.psm1"
@@ -882,13 +881,13 @@ function Build-SetupZip {
     try {
         foreach ($topFile in @("pc.cmd", "pc.ps1", "pc.sh")) {
             $full = Join-Path $BridgeRoot $topFile
-            $entryName = "bridge/$topFile"
+            $entryName = $topFile
             if ((Test-Path -LiteralPath $full -PathType Leaf) -and $addedEntries.Add($entryName)) {
                 [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $full, $entryName)
             }
         }
         $installSh = Join-Path (Join-Path $BridgeRoot "setup") "install-bridge.sh"
-        $installShEntry = "bridge/setup/install-bridge.sh"
+        $installShEntry = "setup/install-bridge.sh"
         if ((Test-Path -LiteralPath $installSh -PathType Leaf) -and $addedEntries.Add($installShEntry)) {
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $installSh, $installShEntry)
         }
@@ -901,7 +900,7 @@ function Build-SetupZip {
             $files = @(Get-ChildItem -LiteralPath $subPath -File -Recurse -ErrorAction SilentlyContinue)
             foreach ($f in $files) {
                 $rel = $f.FullName.Substring($bridgeFull.Length).Replace('\', '/')
-                $entryName = "bridge/$rel"
+                $entryName = $rel
                 if ($addedEntries.Add($entryName)) {
                     [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $entryName)
                 }
@@ -1208,8 +1207,8 @@ function New-WindowsBootstrapScript {
         '}',
         'Expand-Archive -LiteralPath $zipPath -DestinationPath $destRoot -Force',
         '',
-        '$installScript = Join-Path $destRoot "bridge\setup\Install-Bridge.ps1"',
-        '$registerScript = Join-Path $destRoot "bridge\setup\Register-PeerKey.ps1"',
+        '$installScript = Join-Path $destRoot "setup\Install-Bridge.ps1"',
+        '$registerScript = Join-Path $destRoot "setup\Register-PeerKey.ps1"',
         '$newPubKey = Join-Path $destRoot "new-pc.pub"',
         '',
         'if (-not (Test-Path -LiteralPath $installScript)) {',
@@ -1317,8 +1316,8 @@ function New-LinuxBootstrapScript {
         'ZIP_URL="$SERVER_URL/download/bridge-setup.zip"',
         'ZIP_PATH="/tmp/bridge-setup.zip"',
         'DEST_ROOT="$HOME/PCsetup"',
-        'INSTALL_SH="$DEST_ROOT/bridge/setup/install-bridge.sh"',
-        'PC_SH="$DEST_ROOT/bridge/pc.sh"',
+        'INSTALL_SH="$DEST_ROOT/setup/install-bridge.sh"',
+        'PC_SH="$DEST_ROOT/pc.sh"',
         'HUB_PUBKEY="$DEST_ROOT/new-pc.pub"',
         '',
         'echo "==> Downloading bridge setup package from $ZIP_URL"',
@@ -1361,7 +1360,7 @@ function New-LinuxBootstrapScript {
         'echo ""',
         'echo "======================================================="',
         'echo "Linux setup finished!"',
-        'echo "Open PC Bridge Dashboard and click 承認して登録 (Approve):"',
+        'echo "Open MeshDeck Dashboard and click 承認して登録 (Approve):"',
         'echo "  $SERVER_URL/"',
         'echo "======================================================="',
         ''
@@ -1372,7 +1371,7 @@ function New-LinuxBootstrapScript {
 $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, $Port)
 $listener.Start()
 $initNet = Get-NetworkInfo
-Write-DashboardLog "PC Bridge Dashboard listening on 0.0.0.0:$Port (LAN=$($initNet.LanUrl), TS=$($initNet.TailscaleUrl))"
+Write-DashboardLog "MeshDeck Dashboard listening on 0.0.0.0:$Port (LAN=$($initNet.LanUrl), TS=$($initNet.TailscaleUrl))"
 
 try {
     while ($true) {
@@ -1417,7 +1416,7 @@ try {
                 Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
                     ok = $true
                     service = "pc-bridge-dashboard"
-                    title = "PC Bridge Dashboard"
+                    title = "MeshDeck Dashboard"
                     port = $Port
                     lanUrl = $net.LanUrl
                     tailscaleUrl = $net.TailscaleUrl
@@ -1464,7 +1463,7 @@ try {
 
                 $payload = [ordered]@{
                     ok = $true
-                    title = "PC Bridge Dashboard"
+                    title = "MeshDeck Dashboard"
                     generatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
                     lanUrl = $net.LanUrl
                     tailscaleUrl = $net.TailscaleUrl
@@ -1620,7 +1619,7 @@ try {
                     ok = $true
                     pendingId = $pendingId
                     suggestedId = $suggestedId
-                    message = "Enrollment received. Approve it in PC Bridge Dashboard."
+                    message = "Enrollment received. Approve it in MeshDeck Dashboard."
                 })
             }
             elseif ($method -eq "POST" -and $path -eq "/api/pending/approve") {
@@ -2663,5 +2662,5 @@ try {
     }
 } finally {
     $listener.Stop()
-    Write-DashboardLog "PC Bridge Dashboard stopped."
+    Write-DashboardLog "MeshDeck Dashboard stopped."
 }

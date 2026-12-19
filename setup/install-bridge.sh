@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# PC Bridge Installer for Linux Mint (Xfce) / Ubuntu / Debian
+# MeshDeck Installer for Linux Mint (Xfce) / Ubuntu / Debian
 # Usage:
 #   ./install-bridge.sh [--peer-pubkey <path>] [--install-tailscale] [--skip-packages] [--lockdown-ssh] [--enable-ufw] [--no-sleep] [--allow-bridge-sudo] [--repair-rustdesk] [--rustdesk-password <pw>] [--hub-url <url>] [--report-only]
 
@@ -19,7 +19,7 @@ REPORT_ONLY=0
 
 print_help() {
     cat <<'EOF'
-PC Bridge Installer (Linux Mint / Ubuntu / Debian)
+MeshDeck Installer (Linux Mint / Ubuntu / Debian)
 
 Usage:
   install-bridge.sh [options]
@@ -125,7 +125,7 @@ log_ok()   { printf '  [OK]   %s\n' "$1"; }
 log_info() { printf '  [INFO] %s\n' "$1"; }
 log_warn() { printf '  [WARN] %s\n' "$1"; }
 
-echo "PC Bridge Installer (Linux)"
+echo "MeshDeck Installer (Linux)"
 echo "BridgeRoot: $BRIDGE_ROOT"
 
 SSH_DIR="$HOME/.ssh"
@@ -873,7 +873,7 @@ else
     log_warn "$BRIDGE_ROOT/pc.sh not found; skipped symlink."
 fi
 
-SKILL_SRC="$BRIDGE_ROOT/docs/two-pc-bridge-SKILL.md"
+SKILL_SRC="$BRIDGE_ROOT/docs/agent-skill.md"
 SKILL_DST_DIR="$HOME/.gemini/config/skills/two-pc-bridge"
 if [[ -f "$SKILL_SRC" ]]; then
     mkdir -p "$SKILL_DST_DIR"
@@ -909,7 +909,7 @@ PUB_KEY_TEXT="$(cat "$PUB_KEY_PATH" 2>/dev/null || echo "(missing)")"
 
 echo ""
 echo "========================================================================"
-echo "  PC BRIDGE NODE REGISTRATION SUMMARY"
+echo "  MESHDECK NODE REGISTRATION SUMMARY"
 echo "========================================================================"
 echo "  hostname : $LOCAL_HOSTNAME"
 echo "  user     : $NODE_USER"
@@ -957,12 +957,12 @@ if [[ -n "$HUB_URL" ]]; then
     else
         log_warn "ハブ (${ENROLL_URL}) への自動登録リクエスト送信に失敗しました（別LAN・ハブ未起動など）。"
         log_info "ハブと通信できる状態（同一LAN または Tailscale 接続後）になったら、以下のコマンドで自動登録を再実行できます:"
-        log_info "  ~/PCsetup/bridge/setup/install-bridge.sh --report-only --hub-url <hub-url>"
+        log_info "  ${SCRIPT_DIR}/install-bridge.sh --report-only --hub-url <hub-url>"
         log_info "  ※ <hub-url> には接続先の LAN URL または Tailscale URL を指定してください（今回指定: ${HUB_BASE}）。"
-        log_info "または上記のサマリー情報を使って PC Bridge Dashboard から手動登録してください。"
+        log_info "または上記のサマリー情報を使って MeshDeck Dashboard から手動登録してください。"
     fi
 else
-    echo "Register this Linux node in PC Bridge Dashboard using the details above."
+    echo "Register this Linux node in MeshDeck Dashboard using the details above."
 fi
 
 if [[ "$REPORT_ONLY" -eq 0 && "$LOCKDOWN_SSH" -ne 1 ]]; then

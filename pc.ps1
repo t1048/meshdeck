@@ -297,7 +297,7 @@ function Invoke-LocalScript {
 
 function Show-Help {
     $helpText = @"
-Multi-PC Bridge CLI (pc.ps1) - Windows + Linux Fleet
+MeshDeck CLI (pc.ps1) - Windows + Linux Fleet
 
 Usage:
   pc status
@@ -322,20 +322,20 @@ Usage:
 Examples:
   pc status
   pc quota -Fresh
-  pc sh old-pc -- hostname
-  pc sh mint-box -- uname -a
-  pc ps old-pc "Get-Process | Select-Object -First 5"
-  pc push .\file.txt old-pc:C:\Temp\file.txt
-  pc push .\file.txt mint-box:/tmp/file.txt
-  pc pull mint-box:/tmp/dir .\dir
+  pc sh win-peer -- hostname
+  pc sh linux-peer -- uname -a
+  pc ps win-peer "Get-Process | Select-Object -First 5"
+  pc push .\file.txt win-peer:C:\Temp\file.txt
+  pc push .\file.txt linux-peer:/tmp/file.txt
+  pc pull linux-peer:/tmp/dir .\dir
   pc agent auto -Engine auto -Prompt "Summarize repo status"
-  pc agent old-pc -Engine claude -Prompt "Fix bug" -Cwd C:\repo -AllowWrite -UseRunner
-  pc agent mint-box -Engine claude -Prompt "Review repo" -Cwd /home/user/repo
-  pc ide mint-box /home/user/repo
-  pc gui old-pc -Rdp
-  pc gui-pw setup old-pc
+  pc agent win-peer -Engine claude -Prompt "Fix bug" -Cwd C:\repo -AllowWrite -UseRunner
+  pc agent linux-peer -Engine claude -Prompt "Review repo" -Cwd /home/user/repo
+  pc ide linux-peer /home/user/repo
+  pc gui win-peer -Rdp
+  pc gui-pw setup win-peer
   pc gui-pw list
-  pc wake old-pc
+  pc wake win-peer
 "@
     Write-Output $helpText
 }
@@ -971,8 +971,10 @@ function Invoke-Agent {
             $jobB64 = [Convert]::ToBase64String((Get-Utf8NoBom).GetBytes(($requestObj | ConvertTo-Json -Depth 6)))
             $remoteQueueScript = @"
 `$ErrorActionPreference = 'Stop'
-`$base = Join-Path `$env:USERPROFILE 'Documents\PCsetup\bridge\runner'
-if (-not (Test-Path -LiteralPath `$base)) { `$alt = Join-Path `$env:USERPROFILE 'Documents\meshdeck\bridge\runner'; if (Test-Path -LiteralPath `$alt) { `$base = `$alt } }
+`$base = Join-Path `$env:USERPROFILE 'Documents\PCsetup\runner'
+if (-not (Test-Path -LiteralPath `$base)) { `$alt = Join-Path `$env:USERPROFILE 'Documents\meshdeck\runner'; if (Test-Path -LiteralPath `$alt) { `$base = `$alt } }
+# legacy layout (bridge\ subfolder)
+if (-not (Test-Path -LiteralPath `$base)) { foreach (`$leg in @('Documents\PCsetup\bridge\runner', 'Documents\meshdeck\bridge\runner')) { `$alt = Join-Path `$env:USERPROFILE `$leg; if (Test-Path -LiteralPath `$alt) { `$base = `$alt; break } } }
 `$q = Join-Path `$base 'queue'
 if (-not (Test-Path -LiteralPath `$q)) { New-Item -ItemType Directory -Path `$q -Force | Out-Null }
 `$bytes = [Convert]::FromBase64String('$jobB64')
@@ -990,8 +992,10 @@ Write-Output 'QUEUED'
             $deadline = (Get-Date).AddSeconds($timeoutSec)
             while ((Get-Date) -lt $deadline) {
                 $pollScript = @"
-`$base = Join-Path `$env:USERPROFILE 'Documents\PCsetup\bridge\runner\done'
-if (-not (Test-Path -LiteralPath `$base)) { `$alt = Join-Path `$env:USERPROFILE 'Documents\meshdeck\bridge\runner\done'; if (Test-Path -LiteralPath `$alt) { `$base = `$alt } }
+`$base = Join-Path `$env:USERPROFILE 'Documents\PCsetup\runner\done'
+if (-not (Test-Path -LiteralPath `$base)) { `$alt = Join-Path `$env:USERPROFILE 'Documents\meshdeck\runner\done'; if (Test-Path -LiteralPath `$alt) { `$base = `$alt } }
+# legacy layout (bridge\ subfolder)
+if (-not (Test-Path -LiteralPath `$base)) { foreach (`$leg in @('Documents\PCsetup\bridge\runner\done', 'Documents\meshdeck\bridge\runner\done')) { `$alt = Join-Path `$env:USERPROFILE `$leg; if (Test-Path -LiteralPath `$alt) { `$base = `$alt; break } } }
 `$rf = Join-Path `$base '$runId.result.json'
 if (-not (Test-Path -LiteralPath `$rf)) { Write-Output 'PENDING'; exit 0 }
 `$r = [IO.File]::ReadAllText(`$rf, [Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -1740,7 +1744,7 @@ function Invoke-GuiPw {
             $res = Invoke-SshWithStdin -Alias $resolved.Alias -RemoteCommand $remoteCmd -StdinText ($pw + "`n") -TimeoutMs 60000
             if ($res.ExitCode -ne 0) {
                 $errDetail = ($res.Stderr.Trim() + ' ' + $res.Stdout.Trim()).Trim()
-                throw "Failed to configure RustDesk password on Linux peer '$hostKey' (exit $($res.ExitCode)): $errDetail`nIf the helper wrapper or sudoers rule is missing, run on peer:`n  bash ~/PCsetup/bridge/setup/install-bridge.sh --repair-rustdesk --allow-bridge-sudo"
+                throw "Failed to configure RustDesk password on Linux peer '$hostKey' (exit $($res.ExitCode)): $errDetail`nIf the helper wrapper or sudoers rule is missing, run on peer:`n  bash ~/PCsetup/setup/install-bridge.sh --repair-rustdesk --allow-bridge-sudo`n  (legacy layout: ~/PCsetup/bridge/setup/install-bridge.sh)"
             }
         }
         else {
@@ -1881,7 +1885,7 @@ function Invoke-Gui {
         }
         if (-not $portOk) {
             $fixHint = if ($resolved.Platform -eq 'linux') {
-                "Run on peer: bash ~/PCsetup/bridge/setup/install-bridge.sh --repair-rustdesk"
+                "Run on peer: bash ~/PCsetup/setup/install-bridge.sh --repair-rustdesk (legacy layout: ~/PCsetup/bridge/setup/install-bridge.sh)"
             } else {
                 "Run as Admin on peer: Install-Bridge.ps1 -RepairRustDesk"
             }

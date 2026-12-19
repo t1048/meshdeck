@@ -8,20 +8,22 @@ $DesktopDir = [Environment]::GetFolderPath("Desktop")
 if ([string]::IsNullOrWhiteSpace($DesktopDir)) {
     $DesktopDir = Join-Path $env:USERPROFILE "Desktop"
 }
-$LegacyShortcutPath = Join-Path $DesktopDir "TwoPC Bridge Dashboard.lnk"
-if (Test-Path -LiteralPath $LegacyShortcutPath) {
-    Remove-Item -LiteralPath $LegacyShortcutPath -Force
-    Write-Output "Removed legacy shortcut: $LegacyShortcutPath"
+foreach ($legacyName in @("TwoPC Bridge Dashboard.lnk", "PC Bridge Dashboard.lnk")) {
+    $LegacyShortcutPath = Join-Path $DesktopDir $legacyName
+    if (Test-Path -LiteralPath $LegacyShortcutPath) {
+        Remove-Item -LiteralPath $LegacyShortcutPath -Force
+        Write-Output "Removed legacy shortcut: $LegacyShortcutPath"
+    }
 }
 
-$ShortcutPath = Join-Path $DesktopDir "PC Bridge Dashboard.lnk"
+$ShortcutPath = Join-Path $DesktopDir "MeshDeck Dashboard.lnk"
 
 $wsh = New-Object -ComObject WScript.Shell
 $shortcut = $wsh.CreateShortcut($ShortcutPath)
 $shortcut.TargetPath = $TargetCmd
 $shortcut.WorkingDirectory = $DashboardDir
 $shortcut.WindowStyle = 7
-$shortcut.Description = "Start and open PC Bridge Dashboard (http://localhost:8766/)"
+$shortcut.Description = "Start and open MeshDeck Dashboard (http://localhost:8766/)"
 $shortcut.IconLocation = "$env:SystemRoot\System32\shell32.dll,13"
 $shortcut.Save()
 

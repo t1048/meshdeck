@@ -1,8 +1,8 @@
-# PC Bridge Dashboard ユースケース整理・UI/UX 設計書
+# MeshDeck Dashboard ユースケース整理・UI/UX 設計書
 
 ## 1. 背景と現行 UI/UX の課題
 
-現行の `PC Bridge Dashboard`（`bridge/dashboard/index.html`）は、機能追加のたびに 1 枚の縦長ページへセクションを積み上げてきた結果、以下の構造的な UX 課題を抱えています。
+現行の `MeshDeck Dashboard`（`dashboard/index.html`）は、機能追加のたびに 1 枚の縦長ページへセクションを積み上げてきた結果、以下の構造的な UX 課題を抱えています。
 
 1. **初回セットアップが日常画面を占領している**
    - 最も頻度の低い「新しい PC の追加（3 ステップ）」が画面最上部の最大面積（ファーストビュー全体）を常時占有しており、日常的に見たい「各 PC の稼働状態・クォータ・ジョブ」が下に押しやられている。
@@ -55,7 +55,7 @@ flowchart TD
 
 #### A. トップバー（常時表示・高さコンパクト）
 ```text
-[● PC Bridge]   稼働 2/3 台  |  認証: ローカル   [更新]  [クォータ再取得]  [+ PC を追加]
+[● MeshDeck]   稼働 2/3 台  |  認証: ローカル   [更新]  [クォータ再取得]  [+ PC を追加]
 ```
 - 登録待ち PC（`pendingHosts.length > 0`）がある場合のみ、トップバー直下に 1 行のハイライトバナーを表示：
   ```text
@@ -103,7 +103,7 @@ flowchart TD
 - 日常画面から切り離された専用モーダル。
 - 構成はクリーンな 3 ステップ：
   - **Step 1**: OS 選択（Linux / Windows）→ 1 行セットアップコマンド（`setup-linux.sh` / `setup-windows.ps1`）をコピーして追加先 PC で実行。初回実行だけでインストールからハブへの登録通知まで完結する。
-    - 別ネットワーク（異なる LAN）等で初回登録が届かなかった場合の後続手順として、導入済みスクリプトの再送信コマンド（`~/PCsetup/bridge/setup/install-bridge.sh --report-only --hub-url <LAN または Tailscale URL>`）と手動登録への導線を補助表示する（場当たり的な専用ダウンロードスクリプトは作らない）。
+    - 別ネットワーク（異なる LAN）等で初回登録が届かなかった場合の後続手順として、導入済みスクリプトの再送信コマンド（`~/PCsetup/setup/install-bridge.sh --report-only --hub-url <LAN または Tailscale URL>`）と手動登録への導線を補助表示する（場当たり的な専用ダウンロードスクリプトは作らない）。
   - **Step 2**: 自動検出された「登録待ち PC」の Host ID を確認して **「承認して登録」**
   - **Step 3**: 登録完了後、その場で **「疎通テストを実行」** ボタン＋（Linux なら）**「Remote IDE を開く」** ボタンを提示
 
@@ -119,7 +119,7 @@ flowchart TD
 | `POST /api/hosts/probe` | 要認証 | 指定ホストの LAN / Tailscale ポート 22 疎通を即時再確認 | `Test-TcpPortFast` を LAN / Tailscale それぞれ計測し応答時間（ms）と到達経路を返却 |
 | `POST /api/hosts/ide` | 要認証 + **ローカル限定** | Linux ホストを Antigravity Remote SSH で開く | `isLocal` チェック必須。`platform=linux` チェック後、`pc.ps1 ide <id> [remotePath]` を非同期起動 |
 | `POST /api/hosts/gui` | 要認証 + **ローカル限定** | 指定ホストへ GUI（RustDesk / RDP）接続 | `isLocal` チェック必須。hub/ローカル自身は 400。RDP 指定時は `pc.ps1 gui <id> -Rdp` を起動。RustDesk 時は同期的に LAN → Tailscale の `TCP 21118` 事前疎通チェックを行い（未到達時は 502 と修復コマンド `pc gui-pw setup <id>` を返却、`force: true` でバイパス可）、`rustdesk-passwords.json` に保存済み固定パスワードが無い場合は裏で `pc.ps1 gui-pw setup <id>` を同期実行（60 秒タイムアウト）して自動生成・適用した上で `--connect <addr> --password <pw>` で自動ログイン起動する（自動設定失敗時は警告ログのみ記録し従来の `--connect <addr>` で起動継続）。レスポンスの `message` は `"GUI 接続を起動しました"` |
-| `POST /api/hosts/rustdesk-password/setup` | 要認証 + **ローカル限定** | 指定ホストの RustDesk 固定パスワードを設定・ローテーション（UI 非露出・バックエンド互換維持） | `isLocal` チェック必須。`pc.ps1 gui-pw setup <id> [-Rotate]` を同期実行し、対象 PC 側への反映と `bridge/state/rustdesk-passwords.json` への保存を行う |
+| `POST /api/hosts/rustdesk-password/setup` | 要認証 + **ローカル限定** | 指定ホストの RustDesk 固定パスワードを設定・ローテーション（UI 非露出・バックエンド互換維持） | `isLocal` チェック必須。`pc.ps1 gui-pw setup <id> [-Rotate]` を同期実行し、対象 PC 側への反映と `state/rustdesk-passwords.json` への保存を行う |
 | `POST /api/hosts/rustdesk-password/reveal` | 要認証（**非ローカル許可**） | 保存済み RustDesk 固定パスワードを取得（UI 非露出・将来の出先利用/互換維持） | 認証（ローカルまたはトークン）必須だが `isLocal` 制限は課さず、Tailscale 経由のスマホ等からも利用可能。未登録ホスト・未設定時は 404。実行時は必ず接続元 IP と対象ホストを監査ログへ記録 |
 | `POST /api/runs/start` | 要認証 | 読み取り専用でエージェント委譲ジョブをバックグラウンド起動 | `-AllowWrite` は **絶対に付与しない**。`host` は `auto` または `hosts.json` 登録済み ID のみ、`engine` は `auto/claude/agy/cursor` のみ許可 |
 | `GET /api/runs/<runId>` | 要認証 | 指定 Run の `request.json` / `stdout.*` / `stderr.log` / `exit.txt` を返却 | `runId` は `^[A-Za-z0-9._-]+$` で検証（パストラバーサル防止）。各ファイル最大 128 KB で切り詰め返却 |

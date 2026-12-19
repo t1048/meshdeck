@@ -374,7 +374,7 @@ exit 0
         Assert-Equal $res1.StatusCode 200 'First zip download status'
         Assert-True ($res1.Bytes.Length -gt 0) 'Zip bytes non-empty'
 
-        $zipPath = Join-Path (Join-Path (Join-Path $tmpParent 'handoff') 'outgoing') 'bridge-setup.zip'
+        $zipPath = Join-Path (Join-Path (Join-Path $tmpRoot 'state') 'dist') 'bridge-setup.zip'
         Assert-True (Test-Path -LiteralPath $zipPath -PathType Leaf) 'bridge-setup.zip created'
         # Backdate zip timestamp by 10 seconds to simulate stale zip
         $staleTime = (Get-Date).AddSeconds(-10)

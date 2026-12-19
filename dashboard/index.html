@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>PC Bridge Dashboard</title>
+<title>MeshDeck Dashboard</title>
 <style>
   :root {
     --bg: #080c17;
@@ -1132,7 +1132,7 @@
     <div class="brand-group">
       <div class="brand">
         <span id="connDot" class="status-dot offline"></span>
-        <span>PC Bridge</span>
+        <span>MeshDeck</span>
       </div>
       <div class="topbar-pills">
         <span id="fleetSummaryPill" class="badge badge-muted">稼働 -/- 台</span>
@@ -1263,7 +1263,7 @@
         </div>
         <div class="log-body-wrap">
           <div id="logTruncatedAlert" class="alert alert-warn hidden" style="margin-top:0;">
-            出力が上限サイズ（128 KB）を超えたため末尾を切り詰めて表示しています。完全なログはハブ PC の bridge/state/runs/ を確認してください。
+            出力が上限サイズ（128 KB）を超えたため末尾を切り詰めて表示しています。完全なログはハブ PC の state/runs/ を確認してください。
           </div>
           <div id="logEmptyState" class="empty-state">左の一覧からジョブを選択するとログを表示します</div>
           <pre id="logContentPre" class="log-pre hidden"></pre>
@@ -2571,7 +2571,7 @@
       el("wizardStep1Desc").textContent = "追加したい Linux PC のターミナルで以下の 1 行を実行してください。導入からこのハブへの登録通知まで 1 回で完結します。";
       el("wizardOneLiner").textContent = "curl -fsSL " + base + "/download/setup-linux.sh | bash";
       el("wizardLinuxFallback").classList.remove("hidden");
-      el("wizardLinuxReportCmd").textContent = "~/PCsetup/bridge/setup/install-bridge.sh --report-only --hub-url " + base;
+      el("wizardLinuxReportCmd").textContent = "~/PCsetup/setup/install-bridge.sh --report-only --hub-url " + base;
     } else {
       el("wizardStep1Desc").textContent = "追加したい Windows PC の管理者 PowerShell で以下の 1 行を実行してください。導入からこのハブへの登録通知まで 1 回で完結します。";
       el("wizardOneLiner").textContent = "irm " + base + "/download/setup-windows.ps1 | iex";
