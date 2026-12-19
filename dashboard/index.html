@@ -3181,8 +3181,26 @@
     var payload = { pendingId: pendingId, id: hostId };
     // Spec 1.5 / 3.9 (M-4): an existing ID is only overwritten after an explicit confirmation of both fingerprints.
     if (hostIdExists(hostId)) {
-      var knownOld = (hostId === (p.updateOf || p.suggestedId)) ? (p.existingFingerprint || "(なし／不明)") : "(このカードでは不明)";
-      var same = !!(p.existingFingerprint && p.fingerprint && hostId === (p.updateOf || p.suggestedId) && p.existingFingerprint === p.fingerprint);
+      // MJ-2: show the fingerprint of the key registered under the ID being typed (from /api/status hosts[].fingerprint),
+      // not the card's original ID. If it cannot be obtained for an ID other than suggestedId / updateOf, block.
+      var cardId = p.updateOf || p.suggestedId || "";
+      var existingHost = (state.hosts || []).find(function (h) { return h && h.id === hostId; }) || null;
+      var hostFp = existingHost && existingHost.fingerprint ? String(existingHost.fingerprint) : "";
+      var hostHasKey = !!(existingHost && existingHost.pubKeyUploaded);
+      var oldFp = "";
+      if (hostId === cardId) {
+        oldFp = p.existingFingerprint || hostFp;
+      } else {
+        oldFp = hostFp;
+        if (!oldFp && hostHasKey) {
+          showAlert(alertEl, "err", "ID「" + hostId + "」の既存の鍵の指紋を取得できないため、このカードからは上書きできません。" +
+            "ID を「" + (cardId || "新しい ID") + "」にするか、状態を再取得してからやり直してください。");
+          idInput.focus();
+          return;
+        }
+      }
+      var knownOld = oldFp || (hostHasKey ? "(不明)" : "(鍵なし)");
+      var same = !!(oldFp && p.fingerprint && oldFp === p.fingerprint);
       var msg = "ID「" + hostId + "」は登録済みです。設定を更新し、鍵を置き換えます。\n\n" +
         "既存の鍵: " + knownOld + "\n新しい鍵: " + (p.fingerprint || "(不明)") + "\n\n" +
         (same ? "鍵は同じです（更新）。" : "鍵が変わります。ピアの画面に表示された指紋と一致することを確かめてください。") +
@@ -3628,17 +3646,16 @@
       return;
     }
 
-    var payload = {
-      id: id,
-      platform: platform,
-      hostname: hostname,
-      user: user,
-      lan: lan,
-      tailscale: tailscale,
-      mac: mac,
-      os: osLabel,
-      antigravityRemoteSsh: platform === "linux"
-    };
+    // MJ-1 (spec 1.5 / M-1): when updating an existing host, blank fields are left out so the server keeps the
+    // stored value (mac, tailscale, lan, ...). platform and user are required by the server and always sent.
+    // antigravityRemoteSsh is only sent for a new ID, never overwriting an existing setting.
+    var isExisting = hostIdExists(id);
+    var payload = { id: id, platform: platform, user: user };
+    var optional = { hostname: hostname, lan: lan, tailscale: tailscale, mac: mac, os: osLabel };
+    Object.keys(optional).forEach(function (k) {
+      if (optional[k] || !isExisting) payload[k] = optional[k];
+    });
+    if (!isExisting) payload.antigravityRemoteSsh = (platform === "linux");
     if (pubKey) payload.publicKey = pubKey;
 
     var btn = el("manualAddBtn");

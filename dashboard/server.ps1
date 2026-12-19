@@ -392,13 +392,24 @@ function Test-HostIdExists {
 
 function Remove-HostMessageToken {
     # Spec 1.5 / AC-41: drop the removed host's message token (state/msg-tokens.json, dashboard/lib/Messages.psm1).
+    # mn-8: returns "removed" | "none" (no token) | "failed" (msg-tokens.json unreadable / not saved) for the response.
     param([Parameter(Mandatory = $true)][string]$HostId)
     try {
-        return [bool](Remove-MessageTokenForHost -HostId $HostId)
+        if ([bool](Remove-MessageTokenForHost -HostId $HostId)) { return "removed" }
+        return "none"
     } catch {
         Write-DashboardLog "WARN: failed to remove message token for '$HostId': $($_.Exception.Message)"
-        return $false
+        return "failed"
     }
+}
+
+function ConvertTo-ApiIsoStamp {
+    # mn-4: pwsh 7 reads ISO strings back as DateTime; return "yyyy-MM-ddTHH:mm:ssZ" (unparsable values unchanged).
+    param($Value)
+    if ($null -eq $Value) { return "" }
+    $dto = ConvertTo-UtcDateTimeOffset -Value $Value
+    if ($null -eq $dto) { return [string]$Value }
+    return (Format-UtcStamp -Value $dto)
 }
 
 function Get-MessageHubInfo {
@@ -629,7 +640,7 @@ function Get-PendingHostsForResponse {
             publicKey = if ($Authorized) { $pub } else { "" }
             hasPubKey = $hasKey
             sourceIp = [string](Get-PropVal -Obj $it -Name "sourceIp" -Default "")
-            receivedAt = [string](Get-PropVal -Obj $it -Name "receivedAt" -Default "")
+            receivedAt = (ConvertTo-ApiIsoStamp -Value (Get-PropVal -Obj $it -Name "receivedAt" -Default ""))
             # Spec 3.7 / 3.8 / 3.10 (M-4): data for the approval card (fingerprints are not secret).
             tokenId = [string](Get-PropVal -Obj $it -Name "tokenId" -Default "")
             fingerprint = [string](Get-PropVal -Obj $it -Name "fingerprint" -Default "")
@@ -1420,12 +1431,16 @@ function Get-HostsStatusList {
             $keyPath = $HubPubKeyFile
             $pubKeyUploaded = $true
         }
+        $keyFingerprint = ""
         if ($pubKeyUploaded) {
             if ($Authorized) {
                 try { $pubKeyText = ([System.IO.File]::ReadAllText($keyPath, $Utf8NoBom)).Trim() } catch { }
-            }
-            if ($role -ne "hub") {
-                $regCmd = Get-RegisterCommand -KeyPath $keyPath
+                # MJ-2: the approval card compares the registered key's fingerprint with the new one before overwrite.
+                $keyFingerprint = Get-SshKeyFileFingerprint -Path $keyPath
+                # mn-2: registerCommand contains a hub-local path (user name); only for authorized callers.
+                if ($role -ne "hub") {
+                    $regCmd = Get-RegisterCommand -KeyPath $keyPath
+                }
             }
         }
         $idLower = $id.Trim().ToLowerInvariant()
@@ -1455,6 +1470,7 @@ function Get-HostsStatusList {
             isLocal = $isLocalHost
             pubKeyUploaded = $pubKeyUploaded
             pubKey = $pubKeyText
+            fingerprint = $keyFingerprint
             registerCommand = $regCmd
             rustdeskPasswordConfigured = $rdPwConfigured
             rustdeskPasswordUpdatedAt = $rdPwUpdatedAt
@@ -2676,13 +2692,15 @@ try {
                         }
                     }
                 }
-                $msgTokenRemoved = Remove-HostMessageToken -HostId $targetId
+                $msgTokenRevoke = Remove-HostMessageToken -HostId $targetId
                 $sshSynced = Invoke-SyncSshConfig
-                Write-DashboardLog "Removed host '$targetId' (keyRemoved=$keyRemoved, msgTokenRemoved=$msgTokenRemoved, sshSynced=$sshSynced) from $remoteIpStr"
+                Write-DashboardLog "Removed host '$targetId' (keyRemoved=$keyRemoved, msgTokenRevoke=$msgTokenRevoke, sshSynced=$sshSynced) from $remoteIpStr"
                 Send-JsonResponse -Stream $stream -StatusCode 200 -Data ([ordered]@{
                     ok = $true
                     removed = $targetId
                     sshConfigSynced = $sshSynced
+                    msgTokenRevoked = ($msgTokenRevoke -ne "failed")
+                    msgTokenRevoke = $msgTokenRevoke
                 })
             }
             elseif ($method -eq "POST" -and $path -eq "/api/refresh-quota") {

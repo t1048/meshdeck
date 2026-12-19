@@ -154,13 +154,24 @@ function Add-MessageLine {
     }
 }
 
+function ConvertTo-MsgIsoStamp {
+    # mn-4: pwsh 7 turns ISO strings read by ConvertFrom-Json into DateTime; [string] of that is culture-formatted.
+    # Normalize to "yyyy-MM-ddTHH:mm:ssZ". Unparsable values are returned as strings unchanged.
+    param($Value)
+    if ($null -eq $Value) { return "" }
+    $dto = ConvertTo-UtcDateTimeOffset -Value $Value
+    if ($null -eq $dto) { return [string]$Value }
+    return (Format-UtcStamp -Value $dto)
+}
+
 function Get-JsonValueDepth {
     # Spec 5.1 (m-15): an object or array counts 1 plus the deepest child; scalars count 0.
     param($Value)
     if ($null -eq $Value -or $Value -is [string] -or $Value -is [ValueType]) { return 0 }
     $children = @()
     if ($Value -is [System.Management.Automation.PSCustomObject]) {
-        $children = @($Value.PSObject.Properties | ForEach-Object { $_.Value })
+        # mn-1: `,` keeps an array value as one child (ForEach-Object would unroll it and lose a level).
+        foreach ($p in $Value.PSObject.Properties) { $children += ,$p.Value }
     } elseif ($Value -is [System.Collections.IDictionary]) {
         $children = @($Value.Values)
     } elseif ($Value -is [System.Collections.IEnumerable]) {
@@ -258,7 +269,7 @@ function Invoke-MessagesGet {
     foreach ($obj in $sorted) {
         $o = [ordered]@{
             seq = [long]$obj.seq
-            ts = [string](Get-PropVal -Obj $obj -Name "ts" -Default "")
+            ts = (ConvertTo-MsgIsoStamp -Value (Get-PropVal -Obj $obj -Name "ts" -Default ""))
             from = [string](Get-PropVal -Obj $obj -Name "from" -Default "")
             to = [string](Get-PropVal -Obj $obj -Name "to" -Default "")
             kind = [string](Get-PropVal -Obj $obj -Name "kind" -Default "chat")
@@ -368,7 +379,9 @@ function Invoke-MessagesPost {
 # ---------------------------------------------------------------------------------------------------------------
 
 function Read-MsgTokenStore {
-    # Returns an ordered map hostId -> ordered @{ sha256; createdAt; lastUsedAt }. Missing / broken file -> empty.
+    # Returns an ordered map hostId -> ordered @{ sha256; createdAt; lastUsedAt }. Missing / empty file -> empty.
+    # mn-8: a file that exists but cannot be read or parsed throws, so callers never save an empty map over it
+    # (which would drop every other host's token).
     Assert-MessageStoreInitialized
     $map = [ordered]@{}
     if (-not (Test-Path -LiteralPath $script:MsgTokensFile -PathType Leaf)) { return $map }
@@ -389,6 +402,7 @@ function Read-MsgTokenStore {
         }
     } catch {
         Write-MsgLog "WARN: failed to read msg-tokens.json: $($_.Exception.Message)"
+        throw "msg-tokens.json could not be read: $($_.Exception.Message)"
     }
     return $map
 }
@@ -451,7 +465,11 @@ function Resolve-MessageToken {
     param([string]$Plain)
     if ([string]::IsNullOrEmpty($Plain) -or $Plain -notmatch $script:MsgTokenPattern) { return "" }
     $hash = Get-MsgTokenHash -Plain $Plain
-    $map = Read-MsgTokenStore
+    try {
+        $map = Read-MsgTokenStore
+    } catch {
+        return ""
+    }
     $owner = ""
     foreach ($k in @($map.Keys)) {
         if (Test-TokenEqual -Candidate $hash -Expected ([string]$map[$k]["sha256"])) {
@@ -528,6 +546,31 @@ function ConvertTo-ShSingleQuoted {
     return "'" + ([string]$Value).Replace("'", "'\''") + "'"
 }
 
+function Split-BridgePathHome {
+    # mn-9: "~", "~/x", "~\x" -> @{ Home = $true; Rest = "/x" }; anything else -> @{ Home = $false; Rest = path }.
+    param([string]$Path)
+    if ($Path -eq "~") { return @{ Home = $true; Rest = "" } }
+    if ($Path.StartsWith("~/") -or $Path.StartsWith("~\")) { return @{ Home = $true; Rest = $Path.Substring(1) } }
+    return @{ Home = $false; Rest = $Path }
+}
+
+function ConvertTo-ShPathExpression {
+    # mn-9: shell word for a path on the peer. "$NAME" / "${NAME}" become "${NAME}" (expanded by the remote sh);
+    # everything else is single-quoted, so no other expansion or injection is possible.
+    param([string]$Path)
+    $parts = New-Object System.Collections.Generic.List[string]
+    $pos = 0
+    foreach ($m in [regex]::Matches($Path, '\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)')) {
+        if ($m.Index -gt $pos) { $parts.Add((ConvertTo-ShSingleQuoted $Path.Substring($pos, $m.Index - $pos))) }
+        $name = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        $parts.Add('"${' + $name + '}"')
+        $pos = $m.Index + $m.Length
+    }
+    if ($pos -lt $Path.Length) { $parts.Add((ConvertTo-ShSingleQuoted $Path.Substring($pos))) }
+    if ($parts.Count -eq 0) { return "''" }
+    return ($parts -join "")
+}
+
 function New-HubLinkRemoteCommand {
     # Spec 5.6 step 2: the remote command that reads the JSON from stdin and writes <root>/state/hub-link.json.
     param(
@@ -536,7 +579,18 @@ function New-HubLinkRemoteCommand {
     )
     $bp = ([string]$BridgePath).Trim()
     if ($Platform -eq "windows") {
-        $rootExpr = if ([string]::IsNullOrWhiteSpace($bp)) { "(Join-Path `$env:USERPROFILE 'meshdeck')" } else { "'" + $bp.Replace("'", "''") + "'" }
+        if ([string]::IsNullOrWhiteSpace($bp)) {
+            $rootExpr = "(Join-Path `$env:USERPROFILE 'meshdeck')"
+        } else {
+            # mn-9: expand %VAR% and a leading "~" on the peer (the path was otherwise used literally).
+            $sp = Split-BridgePathHome -Path $bp
+            $restExpr = "[Environment]::ExpandEnvironmentVariables('" + ([string]$sp.Rest).Replace("'", "''") + "')"
+            if ($sp.Home) {
+                $rootExpr = if ([string]::IsNullOrEmpty($sp.Rest)) { "`$env:USERPROFILE" } else { "(`$env:USERPROFILE + $restExpr)" }
+            } else {
+                $rootExpr = "($restExpr)"
+            }
+        }
         $script = @(
             "`$ErrorActionPreference = 'Stop'"
             "`$enc = New-Object System.Text.UTF8Encoding(`$false)"
@@ -553,7 +607,14 @@ function New-HubLinkRemoteCommand {
         $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($script))
         return "powershell -NoProfile -NonInteractive -EncodedCommand $encoded"
     }
-    $dExpr = if ([string]::IsNullOrWhiteSpace($bp)) { '"$HOME/meshdeck/state"' } else { ConvertTo-ShSingleQuoted ($bp.TrimEnd('/') + "/state") }
+    if ([string]::IsNullOrWhiteSpace($bp)) {
+        $dExpr = '"$HOME/meshdeck/state"'
+    } else {
+        # mn-9: a leading "~" and $VAR / ${VAR} are expanded on the peer; the rest stays single-quoted.
+        $sp = Split-BridgePathHome -Path $bp
+        $restPath = ([string]$sp.Rest).Replace('\', '/').TrimEnd('/') + "/state"
+        $dExpr = if ($sp.Home) { '"$HOME"' + (ConvertTo-ShPathExpression -Path $restPath) } else { ConvertTo-ShPathExpression -Path $restPath }
+    }
     $inner = "umask 077; d=$dExpr; mkdir -p `"`$d`" && cat > `"`$d/.hub-link.tmp`" && chmod 600 `"`$d/.hub-link.tmp`" && mv -f `"`$d/.hub-link.tmp`" `"`$d/hub-link.json`""
     return "sh -c " + (ConvertTo-ShSingleQuoted $inner)
 }
