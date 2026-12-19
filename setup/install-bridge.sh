@@ -387,10 +387,10 @@ merge_hub_host_json() {
         fi
         while IFS= read -r line; do
             [[ -n "$line" ]] && log_warn "hosts.json: '$line' had role 'hub'; changed to 'peer' (hub is '$hub_id' from hub-host.json)."
-        done < <(printf '%s' "$src_json" | jq -r --arg id "$hub_id" '(.hosts // {}) | to_entries[] | select(.key != $id and (.value | type) == "object" and .value.role == "hub") | .key')
+        done < <(printf '%s' "$src_json" | jq -r --arg id "$hub_id" '(.hosts // {}) | to_entries[] | select(.key != $id and (.value | type) == "object" and ((.value.role // "") | tostring | ascii_downcase | gsub("^\\s+|\\s+$"; "")) == "hub") | .key')
         mkdir -p "$root/config"
         if ! printf '%s' "$src_json" | jq --indent 4 --arg id "$hub_id" --slurpfile hub "$hub" '
-            .hosts = ((.hosts // {}) | with_entries(if .key != $id and (.value | type) == "object" and .value.role == "hub" then .value.role = "peer" else . end))
+            .hosts = ((.hosts // {}) | with_entries(if .key != $id and (.value | type) == "object" and ((.value.role // "") | tostring | ascii_downcase | gsub("^\\s+|\\s+$"; "")) == "hub" then .value.role = "peer" else . end))
             | .hosts[$id] = ((if (.hosts[$id] | type) == "object" then .hosts[$id] else {} end) + $hub[0].host)' > "$hosts.tmp"; then
             rm -f "$hosts.tmp"
             log_warn "Could not write config/hosts.json."
@@ -435,7 +435,8 @@ if not isinstance(hosts, dict):
     emit("ERROR\tconfig/hosts.json 'hosts' is not an object; skipped hub-host merge.")
     sys.exit(2)
 for key, entry in hosts.items():
-    if key != hub_id and isinstance(entry, dict) and entry.get("role") == "hub":
+    # m-5: same normalisation as pc.sh / Capability.psm1 (trim + lower case), so "Hub " is demoted too.
+    if key != hub_id and isinstance(entry, dict) and str(entry.get("role") or "").strip().lower() == "hub":
         entry["role"] = "peer"
         emit("DEMOTED\t%s\t%s" % (key, hub_id))
 current = hosts.get(hub_id)
@@ -510,12 +511,14 @@ legacy_root_notices() {
 }
 
 # Spec 6.1: print an ssh config file without any managed block (MeshDeck and legacy markers).
+# m-4: a BEGIN without its END fails (exit 3) instead of dropping every line after it; callers must not write.
 strip_managed_ssh_blocks() {
     # MIGRATION(ssh-config-markers): legacy PC-BRIDGE / TWO-PC-BRIDGE blocks are removed together with MESHDECK blocks.
     awk '
-        /^[[:space:]]*#[[:space:]]*BEGIN (MESHDECK|PC-BRIDGE|TWO-PC-BRIDGE)[[:space:]]*$/ { skip=1; next }  # MIGRATION(ssh-config-markers)
+        /^[[:space:]]*#[[:space:]]*BEGIN (MESHDECK|PC-BRIDGE|TWO-PC-BRIDGE)[[:space:]]*$/ { skip=1; begin_line=NR; next }  # MIGRATION(ssh-config-markers)
         /^[[:space:]]*#[[:space:]]*END (MESHDECK|PC-BRIDGE|TWO-PC-BRIDGE)[[:space:]]*$/   { skip=0; next }  # MIGRATION(ssh-config-markers)
         !skip { print }
+        END { if (skip) { printf "managed block opened at line %d has no END marker\n", begin_line > "/dev/stderr"; exit 3 } }
     ' "$1"
 }
 
@@ -605,7 +608,11 @@ update_ssh_config() {
     mkdir -p "$(dirname "$cfg")"
     tmp="$(mktemp "$cfg.XXXXXX")"
     if [[ -f "$cfg" ]]; then
-        strip_managed_ssh_blocks "$cfg" > "$tmp"
+        if ! strip_managed_ssh_blocks "$cfg" > "$tmp"; then
+            rm -f "$tmp"
+            log_warn "$cfg has a managed block without its END marker; left unchanged. Fix the file by hand and re-run." >&2
+            return 1
+        fi
     fi
     # Strip trailing blank lines
     sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' "$tmp" 2>/dev/null || true
@@ -1014,12 +1021,15 @@ Defaults:${target_user} !requiretty
 ${target_user} ALL=(root) NOPASSWD: /usr/bin/systemctl start rustdesk, /usr/bin/systemctl stop rustdesk, /usr/bin/systemctl restart rustdesk, /usr/bin/systemctl enable --now rustdesk, /usr/bin/systemctl reload ssh, /usr/bin/systemctl reload sshd, /usr/bin/systemctl reload systemd-logind, /usr/sbin/ufw status, /usr/sbin/ufw status verbose, /usr/sbin/sshd -t, /usr/local/bin/meshdeck-set-rustdesk-pw, /usr/local/bin/meshdeck-set-rustdesk-pw *
 EOF
 
-    if command -v visudo >/dev/null 2>&1; then
-        if ! sudo visudo -cf "$tmp_sudoers" >/dev/null; then
-            echo "ERROR: Generated sudoers file failed visudo -cf validation! Aborting." >&2
-            rm -f "$tmp_sudoers"
-            return 1
-        fi
+    if ! command -v visudo >/dev/null 2>&1 && ! sudo sh -c 'command -v visudo' >/dev/null 2>&1; then
+        echo "ERROR: visudo not found; the sudoers file cannot be validated. Aborting (nothing changed in /etc/sudoers.d)." >&2
+        rm -f "$tmp_sudoers"
+        return 1
+    fi
+    if ! sudo visudo -cf "$tmp_sudoers" >/dev/null; then
+        echo "ERROR: Generated sudoers file failed visudo -cf validation! Aborting." >&2
+        rm -f "$tmp_sudoers"
+        return 1
     fi
 
     sudo install -m 440 -o root -g root "$tmp_sudoers" "$sudoers_file"
@@ -1034,6 +1044,13 @@ EOF
         sudo rm -f "$legacy_wrapper_path"
         log_ok "Removed legacy RustDesk password helper $legacy_wrapper_path."
     fi
+}
+
+# MIGRATION(linux-sudoers): M-2 / spec 6.1 / AC-23. Older installers left /etc/sudoers.d/99-pc-bridge and
+# /usr/local/bin/pc-bridge-set-rustdesk-pw. When either exists the new narrow rules are installed (visudo
+# checked) and the old files removed even without --allow-bridge-sudo, so the old NOPASSWD rules do not survive.
+legacy_bridge_sudo_present() {
+    sudo test -e /etc/sudoers.d/99-pc-bridge || sudo test -e /usr/local/bin/pc-bridge-set-rustdesk-pw  # MIGRATION(linux-sudoers)
 }
 
 # ---------------------------------------------------------------------------
@@ -1065,6 +1082,10 @@ if [[ "$REPAIR_RUSTDESK" -eq 1 ]]; then
     configure_ufw_rules
     if [[ "$ALLOW_BRIDGE_SUDO" -eq 1 ]]; then
         log_step "Installing narrow MeshDeck sudoers rules (--allow-bridge-sudo)"
+        install_bridge_sudoers
+    elif legacy_bridge_sudo_present; then
+        # MIGRATION(linux-sudoers): replace the legacy sudoers rules / helper (M-2).
+        log_step "Migrating legacy sudoers rules (99-pc-bridge) to the MeshDeck ones"
         install_bridge_sudoers
     fi
     exit 0
@@ -1405,7 +1426,7 @@ if [[ -f "$HOSTS_JSON" ]]; then
     if update_ssh_config "$SSH_CONFIG" "$HOSTS_JSON" "$HOST_ID" "$LOCAL_SHORT_HOSTNAME $LOCAL_HOSTNAME"; then
         log_ok "Updated $SSH_CONFIG from $HOSTS_JSON (# BEGIN MESHDECK block; this PC '$HOST_ID' excluded)."
     else
-        log_warn "Skipped ~/.ssh/config update (could not read $HOSTS_JSON; python3 or jq is required)."
+        log_warn "Skipped ~/.ssh/config update (see the warning above; reading $HOSTS_JSON needs python3 or jq)."
     fi
 else
     log_warn "Skipped ~/.ssh/config update (missing $HOSTS_JSON)."
@@ -1452,6 +1473,10 @@ if [[ -f "$SKILL_SRC" ]]; then
 fi
 if [[ "$ALLOW_BRIDGE_SUDO" -eq 1 ]]; then
     log_step "Step 9b: Installing narrow MeshDeck sudoers rules (--allow-bridge-sudo)"
+    install_bridge_sudoers
+elif legacy_bridge_sudo_present; then
+    # MIGRATION(linux-sudoers): replace the legacy sudoers rules / helper (M-2).
+    log_step "Step 9b: Migrating legacy sudoers rules (99-pc-bridge) to the MeshDeck ones"
     install_bridge_sudoers
 fi
 

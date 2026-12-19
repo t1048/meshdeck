@@ -127,6 +127,10 @@ function Remove-ManagedSshConfigBlocks {
             $kept.Add($line)
         }
     }
+    # m-4: a BEGIN without its END would drop every following line; stop instead of rewriting the file.
+    if ($inManaged) {
+        throw "~/.ssh/config has a managed block (# BEGIN MESHDECK / PC-BRIDGE / TWO-PC-BRIDGE) without its END marker; fix the file by hand and re-run."
+    }
     while ($kept.Count -gt 0 -and [string]::IsNullOrWhiteSpace($kept[$kept.Count - 1])) {
         $kept.RemoveAt($kept.Count - 1)
     }
@@ -144,17 +148,50 @@ function New-SshConfigManagedBlock {
     $managedLines = New-Object System.Collections.Generic.List[string]
     $aliases = New-Object System.Collections.Generic.List[string]
     $skipped = New-Object System.Collections.Generic.List[string]
+    # m-1: same value checks as setup/install-bridge.sh (C2) so a hosts.json value can never add ssh_config
+    # directives (for example a line break followed by ProxyCommand). \z is used because $ also matches
+    # before a trailing line break in .NET.
+    $aliasPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z'
+    $hostnamePattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z'
+    $targetPattern = '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}\z'
+    $userPattern = '^[A-Za-z0-9._-]{1,32}\z'
     $managedLines.Add("# BEGIN MESHDECK")
     $entryCount = 0
     foreach ($h in @(Get-NormalizedHosts -Hosts $HostsConfig)) {
         $peerId = [string]$h.Name
+        if ($peerId -cnotmatch $aliasPattern) {
+            Write-Host "[WARN] hosts.json: skipped host with an invalid ID." -ForegroundColor Yellow
+            continue
+        }
+        $peerHostname = [string]$h.Hostname
+        if ($peerHostname -and $peerHostname -cnotmatch $hostnamePattern) {
+            Write-Host "[WARN] hosts.json: skipped '$peerId' (invalid hostname)." -ForegroundColor Yellow
+            continue
+        }
         if (Test-IsSelfHost -HostEntry $h -SelfHostId $SelfHostId) {
             $skipped.Add($peerId)
             continue
         }
         $peerUser = [string]$h.User
+        if ($peerUser -and $peerUser -cnotmatch $userPattern) {
+            Write-Host "[WARN] hosts.json: skipped '$peerId' (invalid user)." -ForegroundColor Yellow
+            continue
+        }
+        $peerPort = [int]$h.SshPort
+        if ($peerPort -lt 1 -or $peerPort -gt 65535) {
+            Write-Host "[WARN] hosts.json: skipped '$peerId' (invalid sshPort)." -ForegroundColor Yellow
+            continue
+        }
         $peerLan = [string]$h.LanIp
+        if ($peerLan -and $peerLan -cnotmatch $targetPattern) {
+            Write-Host "[WARN] hosts.json: '$peerId' has an invalid lan address; skipped alias '$peerId'." -ForegroundColor Yellow
+            $peerLan = ''
+        }
         $peerTs = [string]$h.TailscaleHost
+        if ($peerTs -and $peerTs -cnotmatch $targetPattern) {
+            Write-Host "[WARN] hosts.json: '$peerId' has an invalid tailscale name; skipped alias '$peerId-ts'." -ForegroundColor Yellow
+            $peerTs = ''
+        }
         foreach ($pair in @(@($peerId, $peerLan), @("$peerId-ts", $peerTs))) {
             $alias = [string]$pair[0]
             $target = [string]$pair[1]
@@ -162,6 +199,7 @@ function New-SshConfigManagedBlock {
             if ($entryCount -gt 0) { $managedLines.Add("") }
             $managedLines.Add("Host $alias")
             $managedLines.Add("    HostName $target")
+            if ($peerPort -ne 22) { $managedLines.Add("    Port $peerPort") }
             if ($peerUser) { $managedLines.Add("    User $peerUser") }
             $managedLines.Add("    IdentityFile ~/.ssh/id_ed25519_bridge")
             $managedLines.Add("    IdentitiesOnly yes")
@@ -241,7 +279,12 @@ if (Test-Path -LiteralPath $sshConfigPath) {
 
 $keptLines = @()
 if ($existingConfig.Length -gt 0) {
-    $keptLines = @(Remove-ManagedSshConfigBlocks -Lines ($existingConfig -split "`r?`n"))
+    try {
+        $keptLines = @(Remove-ManagedSshConfigBlocks -Lines ($existingConfig -split "`r?`n"))
+    } catch {
+        Write-Host "ERROR: $($_.Exception.Message) ($sshConfigPath left unchanged)" -ForegroundColor Red
+        exit 1
+    }
 }
 
 $managedBlock = New-SshConfigManagedBlock -HostsConfig $hostsConfig -SelfHostId $selfHostId
