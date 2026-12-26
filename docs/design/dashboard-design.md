@@ -1,5 +1,7 @@
 # MeshDeck Dashboard UI/UX 設計書
 
+> 2026-12-26 変更（ユーザーの依頼）: 各 PC のカードに「パスワードをコピー」を追加した。画面には表示せず、ハブのローカル接続か Tailscale 経由で使える。この文書の「RustDesk 固定パスワードを操作するボタンはない」「表示はローカル限定」という記述より、こちらを優先する。
+
 状態: **実装済み**（`dashboard/index.html`、`dashboard/server.ps1`）。API の詳細は [API](../api.md)、認証と制限は [セキュリティ](../security.md) を参照。
 
 ## 1. 解決した課題

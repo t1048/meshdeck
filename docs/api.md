@@ -57,7 +57,7 @@
 | 23 | `POST /api/hosts/gui` | 管理 | ○ |
 | 24 | `POST /api/hosts/ssh` | 管理 | ○ |
 | 25 | `POST /api/hosts/rustdesk-password/setup` | 管理 | ○ |
-| 26 | `POST /api/hosts/rustdesk-password/reveal` | 管理 | ○ |
+| 26 | `POST /api/hosts/rustdesk-password/reveal` | 管理 | ○（Tailscale も可） |
 | 27 | `POST /api/refresh-quota` | 管理 | |
 | 28 | `POST /api/runs/start` | 管理 | |
 | 29 | `GET /api/runs/{runId}` | 管理 | |
@@ -258,9 +258,9 @@ TCP 22 を確認します（`sshPort` は参照しません）。`bestTransport`
 
 `{ "id": "win-peer", "rotate": false }` → `{ "ok": true, "id", "message" }`。失敗は 500。
 
-### `POST /api/hosts/rustdesk-password/reveal`（ローカル）
+### `POST /api/hosts/rustdesk-password/reveal`（ローカルか Tailscale）
 
-`{ "id": "win-peer" }` → `{ "ok": true, "id", "password", "updatedAt" }`。非ローカルは 403 `local_only`、未設定は 404 `password not configured`。
+`{ "id": "win-peer" }` → `{ "ok": true, "id", "password", "updatedAt" }`。接続元がループバックでも Tailscale（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`）でもなければ 403 `local_only`。未設定は 404 `password not configured`。
 
 ## クォータと実行
 

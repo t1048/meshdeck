@@ -710,6 +710,21 @@ function Test-IsLocalhost {
     return [System.Net.IPAddress]::IsLoopback($RemoteIp)
 }
 
+function Test-IsTailscaleClient {
+    # True when the peer address belongs to Tailscale (100.64.0.0/10 or fd7a:115c:a1e0::/48). That path is encrypted
+    # by WireGuard, unlike plain HTTP over the LAN.
+    param([System.Net.IPAddress]$RemoteIp)
+    if ($null -eq $RemoteIp) { return $false }
+    if ($RemoteIp.IsIPv4MappedToIPv6) {
+        $RemoteIp = $RemoteIp.MapToIPv4()
+    }
+    $b = $RemoteIp.GetAddressBytes()
+    if ($RemoteIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        return ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127)
+    }
+    return ($b[0] -eq 0xFD -and $b[1] -eq 0x7A -and $b[2] -eq 0x11 -and $b[3] -eq 0x5C -and $b[4] -eq 0xA1 -and $b[5] -eq 0xE0)
+}
+
 function Test-Authorized {
     # Spec 4.2-3/4: management token only via header. No implicit loopback auth, no ?token= query.
     param(
@@ -3074,10 +3089,10 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
                     continue
                 }
-                # Spec 4.4: the password is only shown on the hub's own screen.
-                if (-not $isLocal) {
+                # Spec 4.4: only over loopback or Tailscale (encrypted). Plain HTTP over the LAN could be sniffed.
+                if (-not $isLocal -and -not (Test-IsTailscaleClient $remoteIpObj)) {
                     Write-DashboardLog "Rejected non-local POST /api/hosts/rustdesk-password/reveal from $remoteIpStr"
-                    Send-JsonResponse -Stream $stream -StatusCode 403 -Data (New-ErrorBody -Code "local_only" -Message "RustDesk パスワードはハブ PC の画面でのみ表示できます")
+                    Send-JsonResponse -Stream $stream -StatusCode 403 -Data (New-ErrorBody -Code "local_only" -Message "RustDesk パスワードは、ハブ PC の画面か Tailscale 経由で開いたときだけ取得できます")
                     continue
                 }
                 $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers

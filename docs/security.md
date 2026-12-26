@@ -73,7 +73,9 @@ MeshDeck が保証できるのは渡すオプションまでです。各 CLI が
 
 - 24 文字の英数字を生成します。Windows は DPAPI（CurrentUser）で暗号化し、ACL を利用者と SYSTEM に絞って保存します。**Linux は平文（権限 0600）** です。
 - 自動ログインは `rustdesk --connect <addr> --password <pw>` で起動するため、**実行中はパスワードがプロセスの引数に現れ、同じ PC の他のプロセスから読める可能性があります。** 設定時の `rustdesk --password <pw>` も同様です。
-- 表示 API はハブのローカル接続に限ります。CLI の `pc gui-pw show` はパスワードを画面に表示します。
+- 取得 API は、ハブのローカル接続か Tailscale 経由で、管理トークンがあるときだけ使えます。平文 HTTP の LAN 経由は拒否します。取得のたびにホスト ID と接続元を `state/dashboard.log` に記録します。**管理トークンを知る人は、Tailscale 経由で全 PC のパスワードを取得できます。**
+- ダッシュボードの「パスワードをコピー」は、画面に表示せずクリップボードに入れます。クリップボードは自動では消えません。
+- CLI の `pc gui-pw show` はパスワードを画面に表示します。
 - RustDesk は固定パスワードと一時パスワードの両方を使う設定（`use-both-passwords`）になります。
 
 ## sudo（Linux）

@@ -1218,7 +1218,7 @@ try {
     }
 
     # Test (p): Static checks for RustDesk permanent password support in setup scripts and hidden UI management
-    Invoke-TestCase -Name 'Install-Bridge.ps1 and install-bridge.sh include RustDesk password support, and index.html hides password UI' -Body {
+    Invoke-TestCase -Name 'Install-Bridge.ps1 and install-bridge.sh include RustDesk password support, and index.html only offers password copy' -Body {
         $installPs1Path = Join-Path (Join-Path $script:RepoBridgeRoot 'setup') 'Install-Bridge.ps1'
         $installPs1Raw = [System.IO.File]::ReadAllText($installPs1Path, $utf8NoBom)
         Assert-True ($installPs1Raw.Contains('verification-method')) 'Install-Bridge.ps1 missing verification-method'
@@ -1235,8 +1235,8 @@ try {
         $indexPath = Join-Path (Join-Path $script:RepoBridgeRoot 'dashboard') 'index.html'
         $indexRaw = [System.IO.File]::ReadAllText($indexPath, $utf8NoBom)
         Assert-True (-not $indexRaw.Contains('PW 設定')) 'index.html must not expose PW 設定 UI'
-        Assert-True (-not $indexRaw.Contains('PW コピー')) 'index.html must not expose PW コピー UI'
-        Assert-True (-not $indexRaw.Contains('/api/hosts/rustdesk-password/')) 'index.html must not expose /api/hosts/rustdesk-password/ endpoints'
+        Assert-True (-not $indexRaw.Contains('/api/hosts/rustdesk-password/setup')) 'index.html must not expose the password setup endpoint'
+        Assert-True ($indexRaw.Contains('/api/hosts/rustdesk-password/reveal')) 'index.html copies the password through the reveal endpoint'
     }
 
     # =====================================================================================================

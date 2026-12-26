@@ -240,6 +240,8 @@ UI（担当 A1、`dashboard/index.html`）:
 
 ### 4.4 RustDesk パスワードの表示はローカル限定
 
+> 2026-12-26 変更（ユーザーの依頼）: スマホから使うため、Tailscale 経由の取得も許可した。LAN 経由の 403 `local_only` は変わらない。以下は当初の設計。
+
 `/api/hosts/rustdesk-password/reveal` に `if (-not $isLocal) { 403 local_only }` を追加する（`/api/hosts/rustdesk-password/setup` と同じ扱い）。UI は非ローカルでは「表示」ボタンを無効にし、「ハブ PC の画面でのみ表示できます」と書く。
 
 ### 4.5 全ルートの一覧

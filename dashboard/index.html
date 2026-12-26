@@ -1744,6 +1744,99 @@
     if (done) done();
   }
 
+  // Copies a secret and reports whether it really worked. Over plain HTTP navigator.clipboard is unavailable, and
+  // execCommand can be refused when the tap is no longer "recent" (after a network wait, mostly on iOS).
+  function copySecret(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return false; });
+    }
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "-9999px";
+    ta.style.fontSize = "16px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.value = "";
+    document.body.removeChild(ta);
+    return Promise.resolve(ok);
+  }
+
+  // Shown when the automatic copy was refused: a fresh tap on this button is allowed to copy. Gone after 30 s.
+  function showSecretCopyPrompt(hostId, secret) {
+    var box = el("toastContainer");
+    if (!box) return;
+    var old = el("secretCopyPrompt");
+    if (old) old.parentNode.removeChild(old);
+    var t = document.createElement("div");
+    t.id = "secretCopyPrompt";
+    t.className = "toast warn";
+    var msg = document.createElement("div");
+    msg.textContent = hostId + " のパスワードを取得しました。下のボタンを押すとコピーします（30 秒で消えます）";
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn-sm btn-primary";
+    b.style.marginTop = "8px";
+    b.textContent = "コピーする";
+    var close = function () {
+      secret = "";
+      if (t.parentNode) t.parentNode.removeChild(t);
+    };
+    b.addEventListener("click", function () {
+      if (!secret) return;
+      copySecret(secret).then(function (ok) {
+        if (ok) {
+          close();
+          showToast(hostId + " の RustDesk パスワードをコピーしました", "ok");
+        } else {
+          showToast("コピーできませんでした。もう一度押すか、別のブラウザで開いてください", "err");
+        }
+      });
+    });
+    t.appendChild(msg);
+    t.appendChild(b);
+    box.appendChild(t);
+    setTimeout(close, 30000);
+  }
+
+  function triggerPasswordCopy(hostId, btn) {
+    var orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "取得中...";
+    apiPost("/api/hosts/rustdesk-password/reveal", { id: hostId })
+      .then(function (r) {
+        if (!r.ok || !r.json.password) {
+          var reason = r.json.message || r.json.error || ("HTTP " + r.status);
+          if (r.json.error === "password not configured") {
+            reason = "この PC のパスワードは MeshDeck に保存されていません";
+          }
+          showToast("パスワードを取得できません (" + hostId + "): " + reason, "err");
+          return;
+        }
+        var secret = String(r.json.password);
+        return copySecret(secret).then(function (ok) {
+          if (ok) {
+            showToast(hostId + " の RustDesk パスワードをコピーしました", "ok");
+          } else {
+            showSecretCopyPrompt(hostId, secret);
+          }
+        });
+      })
+      .catch(function (err) {
+        showToast("パスワード取得エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        btn.textContent = orig;
+        btn.disabled = !state.authorized;
+      });
+  }
+
   function loadInitialToken() {
     // Spec 4.3: ?token= is read once, stored, and removed from the address bar right away.
     var hadQueryToken = false;
@@ -2167,6 +2260,17 @@
         });
         foot.appendChild(guiBtn);
       }
+
+      var pwBtn = document.createElement("button");
+      pwBtn.type = "button";
+      pwBtn.className = "btn-xs";
+      pwBtn.textContent = h.rustdeskPasswordConfigured ? "パスワードをコピー" : "パスワード未保存";
+      pwBtn.disabled = !state.authorized;
+      pwBtn.title = state.authorized ? "RustDesk の固定パスワードをクリップボードにコピー（画面には表示しません）" : "認証が必要です";
+      pwBtn.addEventListener("click", function () {
+        triggerPasswordCopy(hostId, pwBtn);
+      });
+      foot.appendChild(pwBtn);
 
       var probeBtn = document.createElement("button");
       probeBtn.type = "button";
