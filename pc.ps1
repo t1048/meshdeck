@@ -1982,6 +1982,26 @@ function Resolve-RustDeskExecutable {
     return $null
 }
 
+function Invoke-GuiPwLocked {
+    # One setup at a time: two runs would generate different passwords (target and store disagree) or lose an entry.
+    param([string[]]$ArgsList)
+    if ($ArgsList.Count -lt 1 -or $ArgsList[0].ToLowerInvariant() -ne 'setup') { Invoke-GuiPw -ArgsList $ArgsList; return }
+    $stateDir = Split-Path -Parent (Get-RustDeskPasswordStorePath)
+    if (-not (Test-Path -LiteralPath $stateDir)) { [void](New-Item -ItemType Directory -Path $stateDir -Force) }
+    $lockPath = Join-Path $stateDir 'gui-pw.lock'
+    $lock = $null
+    $deadline = (Get-Date).AddSeconds(50)
+    while ($null -eq $lock) {
+        try { $lock = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None) }
+        catch [System.IO.IOException] {
+            if ((Get-Date) -gt $deadline) { throw 'Another RustDesk password setup is still running. Try again in a minute.' }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    try { Invoke-GuiPw -ArgsList $ArgsList }
+    finally { $lock.Dispose() }
+}
+
 function Invoke-GuiPw {
     param([string[]]$ArgsList)
     if ($ArgsList.Count -lt 1) {
@@ -2128,9 +2148,10 @@ function Invoke-GuiPw {
         if ([string]::IsNullOrWhiteSpace($rdPath)) {
             throw "rustdesk.exe not found in PATH or C:\Program Files\RustDesk\rustdesk.exe"
         }
-        $null = & $rdPath --password $pw 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to set local RustDesk password via rustdesk.exe (exit $LASTEXITCODE)."
+        # rustdesk.exe exits 0 even on failure; only "Done!" means that the password was really set.
+        $rdOut = (& $rdPath --password $pw 2>&1 | Out-String).Trim()
+        if ($rdOut -notmatch 'Done!') {
+            throw "RustDesk did not accept the password: $($rdOut.Replace($pw, '***')). Run as Administrator with the RustDesk service running."
         }
 
         $usrCfg = Join-Path $env:APPDATA 'RustDesk\config\RustDesk2.toml'
@@ -2200,9 +2221,10 @@ if ([string]::IsNullOrWhiteSpace($rdPath)) {
     [Console]::Error.WriteLine('RUSTDESK_NOT_FOUND')
     exit 3
 }
-$null = & $rdPath --password $pw 2>&1
-if ($LASTEXITCODE -ne 0) {
-    [Console]::Error.WriteLine("RUSTDESK_SET_PW_FAILED:$LASTEXITCODE")
+$rdOut = (& $rdPath --password $pw 2>&1 | Out-String).Trim()
+if ($rdOut -notmatch 'Done!') {
+    [Console]::Error.WriteLine("RUSTDESK_SET_PW_FAILED:" + $rdOut.Replace($pw, '***'))
+    if ($rdOut -match 'administrative privileges') { [Console]::Error.WriteLine('ADMIN_REQUIRED') }
     exit 4
 }
 function Set-TomlOpt {
@@ -3313,7 +3335,7 @@ try {
         'logs'   { Invoke-Logs -ArgsList $Rest }
         'quota'  { Invoke-Quota -ArgsList $Rest }
         'gui'    { Invoke-Gui -ArgsList $Rest }
-        'gui-pw' { Invoke-GuiPw -ArgsList $Rest }
+        'gui-pw' { Invoke-GuiPwLocked -ArgsList $Rest }
         'doctor' { Invoke-Doctor -ArgsList $Rest }
         'wake'   { Invoke-Wake -ArgsList $Rest }
         'msg'    { Invoke-Msg -ArgsList $Rest }

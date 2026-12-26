@@ -1169,6 +1169,9 @@
 <!-- Hub status banner: red = hub not configured, yellow = legacy hub id -->
 <div id="hubStatusBanner" class="hub-banner hidden" role="status"></div>
 
+<!-- Recovery banner: red until the hub can be recovered from outside with nobody in front of it -->
+<div id="recoveryBanner" class="hub-banner hub-banner-none hidden" role="alert"></div>
+
 <!-- Conditional 1-line Pending Banner -->
 <div id="pendingBanner" class="pending-banner hidden">
   <div class="pending-banner-inner">
@@ -1823,6 +1826,10 @@
         return copySecret(secret).then(function (ok) {
           if (ok) {
             showToast(hostId + " の RustDesk パスワードをコピーしました", "ok");
+            var hubId = state.hub ? String(state.hub.id || "") : "";
+            if (hostId === hubId) {
+              showToast("スマホ側にも保存してください。ハブの再起動後は、ログインするまでこの画面を開けません", "warn");
+            }
           } else {
             showSecretCopyPrompt(hostId, secret);
           }
@@ -1830,6 +1837,28 @@
       })
       .catch(function (err) {
         showToast("パスワード取得エラー: " + err.message, "err");
+      })
+      .finally(function () {
+        btn.textContent = orig;
+        btn.disabled = !state.authorized;
+      });
+  }
+
+  function triggerPasswordSetup(hostId, btn) {
+    var orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "設定中...";
+    apiPost("/api/hosts/rustdesk-password/setup", { id: hostId })
+      .then(function (r) {
+        if (!r.ok) {
+          showToast("パスワード設定失敗 (" + hostId + "): " + (r.json.message || r.json.error || ("HTTP " + r.status)), "err");
+          return;
+        }
+        showToast(hostId + " に RustDesk パスワードを設定しました", "ok");
+        fetchStatus();
+      })
+      .catch(function (err) {
+        showToast("パスワード設定エラー: " + err.message, "err");
       })
       .finally(function () {
         btn.textContent = orig;
@@ -2263,12 +2292,18 @@
 
       var pwBtn = document.createElement("button");
       pwBtn.type = "button";
-      pwBtn.className = "btn-xs";
-      pwBtn.textContent = h.rustdeskPasswordConfigured ? "パスワードをコピー" : "パスワード未保存";
+      pwBtn.className = "btn-xs" + (h.rustdeskPasswordConfigured ? "" : " btn-warn");
+      pwBtn.textContent = h.rustdeskPasswordConfigured ? "パスワードをコピー" : "パスワード未設定 → 設定";
       pwBtn.disabled = !state.authorized;
       pwBtn.title = state.authorized ? "RustDesk の固定パスワードをクリップボードにコピー（画面には表示しません）" : "認証が必要です";
       pwBtn.addEventListener("click", function () {
-        triggerPasswordCopy(hostId, pwBtn);
+        if (h.rustdeskPasswordConfigured) {
+          triggerPasswordCopy(hostId, pwBtn);
+        } else if (isHub || h.isLocal) {
+          showToast("ハブ自身の設定には、このPCの前での管理者の許可が必要です（Install-Bridge.ps1 -HubRecoveryOnly）", "err");
+        } else {
+          triggerPasswordSetup(hostId, pwBtn);
+        }
       });
       foot.appendChild(pwBtn);
 
@@ -3856,6 +3891,8 @@
       state.tokenFromStatus = true;
     }
     state.hub = data.hub || null;
+    state.recoveryMissing = Array.isArray(data.recoveryMissing) ? data.recoveryMissing : [];
+    renderRecoveryBanner();
     state.hosts = Array.isArray(data.hosts) ? data.hosts : [];
     state.pendingHosts = Array.isArray(data.pendingHosts) ? data.pendingHosts : [];
     state.capabilities = Array.isArray(data.capabilities) ? data.capabilities : (data.capabilities ? [data.capabilities] : []);
@@ -3934,6 +3971,23 @@
       banner.className = "hub-banner hub-banner-legacy";
       banner.textContent = "旧形式の設定でハブ（" + (state.hub.id || "") + "）を判定しています。config/hosts.json のこの行に \"role\": \"hub\" を追加してください。";
     }
+  }
+
+  function renderRecoveryBanner() {
+    var banner = el("recoveryBanner");
+    var labels = {
+      "rustdesk-password": "このハブの RustDesk 固定パスワードが未設定",
+      "rustdesk-service": "RustDesk サービスが自動起動で動いていない",
+      "tailscale-service": "Tailscale サービスが自動起動で動いていない",
+      "tailscale-connected": "Tailscale が未接続、または鍵の期限が 14 日以内",
+      "tailscale-unattended": "Tailscale がログイン前に接続しない",
+      "hub-autostart": "ログイン時にハブが自動起動しない",
+      "check-failed": "復旧手段を確認できない（state/dashboard.log を参照）"
+    };
+    var missing = (state.recoveryMissing || []).map(function (id) { return labels[id] || id; });
+    banner.classList.toggle("hidden", missing.length === 0);
+    banner.textContent = missing.length === 0 ? "" :
+      "このハブは、再起動すると外から復旧できません。外出前に直してください。未達: " + missing.join(" / ");
   }
 
   function loadHubPubKey(force) {

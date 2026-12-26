@@ -56,7 +56,7 @@
 | 22 | `POST /api/hosts/ide` | 管理 | ○ |
 | 23 | `POST /api/hosts/gui` | 管理 | ○ |
 | 24 | `POST /api/hosts/ssh` | 管理 | ○ |
-| 25 | `POST /api/hosts/rustdesk-password/setup` | 管理 | ○ |
+| 25 | `POST /api/hosts/rustdesk-password/setup` | 管理 | ○（Tailscale も可） |
 | 26 | `POST /api/hosts/rustdesk-password/reveal` | 管理 | ○（Tailscale も可） |
 | 27 | `POST /api/refresh-quota` | 管理 | |
 | 28 | `POST /api/runs/start` | 管理 | |
@@ -109,7 +109,7 @@ Web UI の HTML。
 
 ### `GET /api/status`
 
-応答の主な項目: `ok`、`title`、`generatedAt`、`lanUrl`、`tailscaleUrl`、`isLocal`、`authorized`、`token`、`hub`（`status`、`id`、`fingerprint`）、`hosts[]`、`pendingHosts[]`、`setupZipExists`、`setupZipSize`、`setupZipSha256`、`capabilities`、`runs[]`（直近 20 件。`runId`、`targetHost`、`engine`、`exitCode`、`timestamp`）。
+応答の主な項目: `ok`、`title`、`generatedAt`、`lanUrl`、`tailscaleUrl`、`isLocal`、`authorized`、`token`、`hub`（`status`、`id`、`fingerprint`）、`recoveryMissing[]`（ハブを外から復旧するために足りない条件。管理トークンがあるときだけ）、`hosts[]`、`pendingHosts[]`、`setupZipExists`、`setupZipSize`、`setupZipSha256`、`capabilities`、`runs[]`（直近 20 件。`runId`、`targetHost`、`engine`、`exitCode`、`timestamp`）。
 
 `token` に管理トークンが入るのは、接続元がループバックで、`Host` が `127.0.0.1` / `localhost` / `[::1]`、`Origin` がないか一致し、`Sec-Fetch-Site` がないか `same-origin` の場合だけです。
 
@@ -190,7 +190,7 @@ Content-Type: application/json
   "registerCommand": "powershell ...", "sshConfigSynced": true, "msgTokenDelivered": true }
 ```
 
-配送に失敗すると `msgTokenDelivered: false` と `manualLoginCommand`（`pc msg login ...`）を返します。平文はこの 1 回だけです。SSH の待ちがあるため、応答まで最大約 30 秒かかることがあります。エラー: 400（`pendingId is required`、`invalid id`、`invalid user`、`lan or tailscale is required`、`invalid lan address`、`invalid tailscale hostname`）、404 `pending host not found`、409 `id_is_hub` / `host_exists`。
+配送に失敗すると `msgTokenDelivered: false` と `manualLoginCommand`（`pc msg login ...`）を返します。平文はこの 1 回だけです。承認後、RustDesk の固定パスワードの設定を裏で始めます（`passwordProvisioningStarted`。結果は `state/gui-pw-<id>.*.log`）。SSH の待ちがあるため、応答まで最大約 30 秒かかることがあります。エラー: 400（`pendingId is required`、`invalid id`、`invalid user`、`lan or tailscale is required`、`invalid lan address`、`invalid tailscale hostname`）、404 `pending host not found`、409 `id_is_hub` / `host_exists`。
 
 ### `POST /api/pending/dismiss`
 
@@ -254,7 +254,7 @@ TCP 22 を確認します（`sshPort` は参照しません）。`bestTransport`
 
 `pc sh <id>` を新しい端末（`wt.exe` があればタブ、なければ PowerShell のウィンドウ）で開きます。ハブ自身・ローカルホストは 400。応答 `{ "ok": true, "id", "message" }`。
 
-### `POST /api/hosts/rustdesk-password/setup`（ローカル）
+### `POST /api/hosts/rustdesk-password/setup`（ローカルか Tailscale）
 
 `{ "id": "win-peer", "rotate": false }` → `{ "ok": true, "id", "message" }`。失敗は 500。
 

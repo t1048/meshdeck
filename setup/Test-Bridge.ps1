@@ -266,6 +266,30 @@ if ($runLocal) {
         }
     }
 
+    # 6b-2. Hub only: every link needed to recover it from outside after a reboot. A gap is a FAIL, not a WARN.
+    try {
+        Import-Module (Join-Path $PSScriptRoot '..\lib\Capability.psm1') -Force -DisableNameChecking
+        $recHosts = Get-BridgeHosts
+        $recHub = Get-HubHost -Config $recHosts
+        $recSelf = [string](Resolve-SelfHostId -Config $recHosts)
+        if (-not [string]::IsNullOrWhiteSpace([string]$recHub.HubId) -and ([string]$recHub.HubId -ieq $recSelf)) {
+            $recStored = $false
+            $recPwPath = Join-Path $bridgeRoot 'state\rustdesk-passwords.json'
+            if (Test-Path -LiteralPath $recPwPath) {
+                $recPw = Get-Content -LiteralPath $recPwPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $recEntry = $null
+                if ($null -ne $recPw.PSObject.Properties['passwords'] -and $null -ne $recPw.passwords.PSObject.Properties[$recSelf]) { $recEntry = $recPw.passwords.$recSelf }
+                $recStored = ($null -ne $recEntry -and -not [string]::IsNullOrWhiteSpace([string]$recEntry.password))
+            }
+            foreach ($it in @(Get-HubRecoveryReadiness -PasswordStored $recStored -Port (Get-HubDashboardPort -Hub $recHub.Hub))) {
+                if ($it.ok) { Write-Pass "Hub recovery: $($it.id)" $it.label }
+                else { Write-Fail "Hub recovery: $($it.id)" "NOT MET: $($it.label) (run Install-Bridge.ps1 -HubRecoveryOnly as Administrator)" }
+            }
+        }
+    } catch {
+        Write-Fail "Hub recovery" "Could not check: $($_.Exception.Message)"
+    }
+
     # 6c. Legacy (pre-MeshDeck) leftovers: firewall rules and scheduled task
     # MIGRATION(legacy-names): detect leftovers of the TwoPC-Bridge-* naming (re-run Install-Bridge.ps1 to clean up).
     $legacyFwRules = @(Get-NetFirewallRule -Name "TwoPC-Bridge-*" -ErrorAction SilentlyContinue)

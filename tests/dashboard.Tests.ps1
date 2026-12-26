@@ -1235,7 +1235,7 @@ try {
         $indexPath = Join-Path (Join-Path $script:RepoBridgeRoot 'dashboard') 'index.html'
         $indexRaw = [System.IO.File]::ReadAllText($indexPath, $utf8NoBom)
         Assert-True (-not $indexRaw.Contains('PW 設定')) 'index.html must not expose PW 設定 UI'
-        Assert-True (-not $indexRaw.Contains('/api/hosts/rustdesk-password/setup')) 'index.html must not expose the password setup endpoint'
+        Assert-True ($indexRaw.Contains('/api/hosts/rustdesk-password/setup')) 'index.html can set a missing password'
         Assert-True ($indexRaw.Contains('/api/hosts/rustdesk-password/reveal')) 'index.html copies the password through the reveal endpoint'
     }
 

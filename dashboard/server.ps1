@@ -1392,6 +1392,42 @@ function Read-RustDeskPasswordMap {
     return $map
 }
 
+function Start-HostPasswordProvisioning {
+    # A new peer gets its RustDesk password as part of enrollment (over SSH, in the background: the server handles one
+    # request at a time). Output goes to state/gui-pw-<id>.*.log and never contains the password.
+    param([Parameter(Mandatory = $true)][string]$HostId)
+    if ($HostId -notmatch $HostIdPattern) { return $false }
+    if (-not (Test-Path -LiteralPath $PcScriptPath -PathType Leaf)) { return $false }
+    try {
+        Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PcScriptPath`" gui-pw setup $HostId" -RedirectStandardOutput (Join-Path $StateDir "gui-pw-$HostId.out.log") -RedirectStandardError (Join-Path $StateDir "gui-pw-$HostId.err.log") | Out-Null
+        return $true
+    } catch {
+        Write-DashboardLog "Could not start RustDesk password provisioning for '$HostId': $($_.Exception.Message)"
+        return $false
+    }
+}
+
+$script:RecoveryCache = $null
+$script:RecoveryCacheAt = [DateTime]::MinValue
+
+function Get-HubRecoveryMissing {
+    # IDs of the unmet conditions for recovering this hub from outside. Cached: the UI polls /api/status.
+    param([string]$HubId)
+    if ($null -ne $script:RecoveryCache -and ((Get-Date) - $script:RecoveryCacheAt).TotalSeconds -lt 60) { return $script:RecoveryCache }
+    $missing = @()
+    try {
+        $map = Read-RustDeskPasswordMap
+        $stored = (-not [string]::IsNullOrWhiteSpace($HubId)) -and $map.ContainsKey($HubId.Trim().ToLowerInvariant())
+        $missing = @(Get-HubRecoveryReadiness -PasswordStored $stored -Port $Port | Where-Object { -not $_.ok } | ForEach-Object { [string]$_.id })
+    } catch {
+        Write-DashboardLog "Recovery readiness check failed: $($_.Exception.Message)"
+        $missing = @('check-failed')
+    }
+    $script:RecoveryCache = [PSCustomObject]@{ items = $missing }
+    $script:RecoveryCacheAt = Get-Date
+    return $script:RecoveryCache
+}
+
 function Get-HostsStatusList {
     param([bool]$Authorized = $false)
     $cfg = Read-HostsConfig
@@ -1710,6 +1746,9 @@ try {
                 $capsArr = $null
                 if ($null -ne $caps) { $capsArr = @($caps) }
                 $runs = @(Get-RecentRunsList -Limit 20)
+                # Only for authorized callers: weak spots are not shown to anonymous clients.
+                $recoveryMissing = @()
+                if ($authorized) { $recoveryMissing = @((Get-HubRecoveryMissing -HubId ([string]$hubRes.HubId)).items) }
                 $tokenOut = if (Test-TokenDisclosureAllowed -RemoteIp $remoteIpObj -Headers $req.Headers) { $Token } else { "" }
 
                 $payload = [ordered]@{
@@ -1726,6 +1765,7 @@ try {
                         id = [string]$hubRes.HubId
                         fingerprint = $hubFingerprint
                     }
+                    recoveryMissing = $recoveryMissing
                     hosts = @($hostsList)
                     pendingHosts = @(Get-PendingHostsForResponse -Authorized $authorized)
                     setupZipExists = $zipExists
@@ -2375,6 +2415,7 @@ try {
                     sshConfigSynced = $sshSynced
                 }
                 foreach ($mk in @($msgIssue.Keys)) { $approveOut[$mk] = $msgIssue[$mk] }
+                $approveOut["passwordProvisioningStarted"] = [bool](Start-HostPasswordProvisioning -HostId $finalId)
                 Send-JsonResponse -Stream $stream -StatusCode 200 -Data $approveOut
             }
             elseif ($path -eq "/api/messages") {
@@ -3035,9 +3076,10 @@ try {
                     Send-JsonResponse -Stream $stream -StatusCode 401 -Data ([ordered]@{ ok = $false; error = "unauthorized" })
                     continue
                 }
-                if (-not $isLocal) {
+                # Same rule as reveal: loopback or Tailscale, so a missing password can be fixed while away.
+                if (-not $isLocal -and -not (Test-IsTailscaleClient $remoteIpObj)) {
                     Write-DashboardLog "Rejected non-local POST /api/hosts/rustdesk-password/setup from $remoteIpStr"
-                    Send-JsonResponse -Stream $stream -StatusCode 403 -Data ([ordered]@{ ok = $false; error = "local-only action" })
+                    Send-JsonResponse -Stream $stream -StatusCode 403 -Data (New-ErrorBody -Code "local_only" -Message "RustDesk パスワードは、ハブ PC の画面か Tailscale 経由で開いたときだけ設定できます")
                     continue
                 }
                 $parsedReq = Read-JsonRequestBody -Stream $stream -Headers $req.Headers

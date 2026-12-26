@@ -1803,7 +1803,63 @@ $p=[Diagnostics.Process]::Start($i);$p.WaitForExit();$p.ExitCode}
 '@
 }
 
+function Get-HubRecoveryReadiness {
+    # Can this hub be recovered from outside after a reboot, with nobody in front of it? Read-only, no admin needed.
+    # Every item must be ok: one missing link (for example no stored RustDesk password) means a locked-out hub.
+    param(
+        [Parameter(Mandatory = $true)][bool]$PasswordStored,
+        [string]$Root = (Get-BridgeRoot),
+        [int]$Port = 8766
+    )
+    $items = New-Object System.Collections.Generic.List[object]
+    $add = {
+        param([string]$Id, [bool]$Ok, [string]$Label)
+        $items.Add([PSCustomObject]@{ id = $Id; ok = $Ok; label = $Label })
+    }
+
+    & $add 'rustdesk-password' $PasswordStored 'RustDesk permanent password is stored'
+
+    $rd = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
+    & $add 'rustdesk-service' ($null -ne $rd -and $rd.Status -eq 'Running' -and $rd.StartType -eq 'Automatic') 'RustDesk service is running and starts automatically'
+
+    $ts = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+    & $add 'tailscale-service' ($null -ne $ts -and $ts.Status -eq 'Running' -and $ts.StartType -eq 'Automatic') 'Tailscale service is running and starts automatically'
+
+    $unattended = $false
+    $connected = $false
+    $tsExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    if (Test-Path -LiteralPath $tsExe) {
+        try {
+            $prefs = (& $tsExe debug prefs 2>$null | Out-String) | ConvertFrom-Json
+            $unattended = [bool](Get-ObjectPropertyValue -Object $prefs -Names @('ForceDaemon') -Default $false)
+        } catch { $unattended = $false }
+        try {
+            $tsState = (& $tsExe status --json --peers=false 2>$null | Out-String) | ConvertFrom-Json
+            $connected = ([string](Get-ObjectPropertyValue -Object $tsState -Names @('BackendState') -Default '')) -eq 'Running'
+            $expiry = Get-ObjectPropertyValue -Object (Get-ObjectPropertyValue -Object $tsState -Names @('Self')) -Names @('KeyExpiry')
+            # An expired key locks everyone out, so it has to be renewed at least 14 days ahead.
+            if ($null -ne $expiry -and ([datetime]$expiry).ToUniversalTime() -lt [datetime]::UtcNow.AddDays(14)) { $connected = $false }
+        } catch { $connected = $false }
+    }
+    & $add 'tailscale-connected' $connected 'Tailscale is logged in and its key is valid for 14 more days'
+    & $add 'tailscale-unattended' $unattended 'Tailscale connects before anyone logs in (unattended mode)'
+
+    $autostart = $false
+    $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'MeshDeck Hub.lnk'
+    if (Test-Path -LiteralPath $lnk) {
+        try {
+            $sc = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+            $scArgs = [string]$sc.Arguments
+            $autostart = ($scArgs.IndexOf((Join-Path $Root 'dashboard\server.ps1'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($scArgs -match "-Port $Port\s*$")
+        } catch { $autostart = $false }
+    }
+    & $add 'hub-autostart' $autostart 'The hub starts automatically at login'
+
+    return $items.ToArray()
+}
+
 Export-ModuleMember -Function @(
+    'Get-HubRecoveryReadiness',
     'Get-BridgeRoot',
     'Get-BridgeHosts',
     'Get-NormalizedHosts',

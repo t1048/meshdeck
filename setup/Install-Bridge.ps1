@@ -27,6 +27,10 @@
     Only repair RustDesk Direct IP config (LocalService + user RustDesk2.toml),
     firewall rules (21118/tcp, 21118/udp, 21119/udp), restart service, and verify TCP 21118.
 
+.PARAMETER HubRecoveryOnly
+    Hub only: set up just what is needed to recover this PC from outside after
+    a reboot (RustDesk password, Tailscale unattended mode, hub autostart).
+
 .PARAMETER RustDeskPassword
     Optional permanent RustDesk password (12-64 ASCII alphanumeric characters).
     Falls back to environment variable MESHDECK_RUSTDESK_PASSWORD when omitted
@@ -49,6 +53,8 @@ param(
     [switch]$SkipTests,
 
     [switch]$RepairRustDesk,
+
+    [switch]$HubRecoveryOnly,
 
     [string]$RustDeskPassword = ""
 )
@@ -248,9 +254,11 @@ function Repair-RustDeskDirectIp {
     if (-not [string]::IsNullOrEmpty($effectivePassword)) {
         try {
             Write-Info "Applying RustDesk permanent password via CLI..."
-            $pwProc = Start-Process -FilePath $rustdeskExePath -ArgumentList @("--password", $effectivePassword) -Wait -PassThru -WindowStyle Hidden
-            if ($pwProc.ExitCode -ne 0) {
-                Write-Warn "RustDesk password CLI returned exit code $($pwProc.ExitCode)."
+            # rustdesk.exe exits 0 even on failure; only "Done!" means success. Its service must be up first.
+            for ($w = 0; $w -lt 20 -and $null -eq (Get-NetTCPConnection -State Listen -LocalPort 21118 -ErrorAction SilentlyContinue); $w++) { Start-Sleep -Seconds 1 }
+            $pwOut = (& $rustdeskExePath --password $effectivePassword | Out-String).Trim()
+            if ($pwOut -notmatch 'Done!') {
+                Write-Warn "RustDesk did not accept the password: $($pwOut.Replace($effectivePassword, '***'))"
                 if ($Strict) { return $false }
             } else {
                 Write-Ok "Configured RustDesk permanent password via CLI."
@@ -283,6 +291,55 @@ function Repair-RustDeskDirectIp {
     }
     Write-Warn "RustDesk Direct IP verification incomplete: serviceCfg=$svcOk, userCfg=$usrOk, tcp21118Listen=$portOk"
     return (-not $Strict)
+}
+
+function Set-HubRecoveryAccess {
+    # The hub must never be left without a way in from outside. Returns $true only when every link is in place.
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [string]$Password = "",
+        [int]$Port = 8766
+    )
+    foreach ($svcName in @('RustDesk', 'Tailscale')) {
+        try {
+            Set-Service -Name $svcName -StartupType Automatic -ErrorAction Stop
+            Start-Service -Name $svcName -ErrorAction Stop
+        } catch { Write-Warn "Service '$svcName': $($_.Exception.Message)" }
+    }
+    # RustDesk accepts --password only once its service is up.
+    for ($i = 0; $i -lt 20 -and $null -eq (Get-NetTCPConnection -State Listen -LocalPort 21118 -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+    $pcScript = Join-Path $Root 'pc.ps1'
+    $pwArgs = @('gui-pw', 'setup', 'local')
+    if (-not [string]::IsNullOrEmpty($Password)) { $pwArgs += @('-Password', $Password) }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $pcScript @pwArgs | ForEach-Object { Write-Info "  $_" }
+    $stored = ($LASTEXITCODE -eq 0)
+    if (-not $stored) { Write-Warn "Could not set the RustDesk password for this hub (exit $LASTEXITCODE)." }
+
+    $tsExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    if (Test-Path -LiteralPath $tsExe) {
+        & $tsExe set --unattended=true | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Warn "tailscale set --unattended failed (exit $LASTEXITCODE)." }
+    }
+
+    $serverScript = Join-Path $Root 'dashboard\server.ps1'
+    $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'MeshDeck Hub.lnk'
+    $sc = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+    $sc.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$serverScript`" -Port $Port"
+    $sc.WorkingDirectory = Split-Path -Parent $serverScript
+    $sc.WindowStyle = 7
+    $sc.Save()
+
+    $allOk = $true
+    foreach ($it in @(Get-HubRecoveryReadiness -PasswordStored $stored -Root $Root -Port $Port)) {
+        if ($it.ok) { Write-Ok "Recovery: $($it.label)" }
+        else { $allOk = $false; Write-Host "MISSING: $($it.label)" -ForegroundColor Red }
+    }
+    if ($allOk) {
+        Write-Host "IMPORTANT: save this hub's RustDesk password on your phone now (dashboard, copy button)." -ForegroundColor Yellow
+        Write-Host "After a reboot the dashboard is down until someone logs in, so it cannot show the password then." -ForegroundColor Yellow
+    }
+    return $allOk
 }
 
 function Test-IsAdministrator {
@@ -697,6 +754,22 @@ if (-not (Test-IsAdministrator)) {
 
 $bridgeRoot = Split-Path -Parent $PSScriptRoot
 $hostsPath = Join-Path $bridgeRoot "config\hosts.json"
+if ($HubRecoveryOnly) {
+    $recoveryConfig = Get-BridgeHosts -Path $hostsPath
+    $recoveryHub = Get-HubHost -Config $recoveryConfig
+    $recoveryHubId = [string]$recoveryHub.HubId
+    if ([string]::IsNullOrWhiteSpace($recoveryHubId) -or ($recoveryHubId -ine [string](Resolve-SelfHostId -Config $recoveryConfig))) {
+        Write-Host "ERROR: -HubRecoveryOnly is for the hub PC only." -ForegroundColor Red
+        exit 1
+    }
+    Write-Step "Hub recovery mode: RustDesk password + Tailscale unattended + hub autostart"
+    if (Set-HubRecoveryAccess -Root $bridgeRoot -Password $effectiveRustDeskPassword -Port (Get-HubDashboardPort -Hub $recoveryHub.Hub)) {
+        Write-Host "This hub can be reached from outside after a reboot. Now test it from a phone on mobile data." -ForegroundColor Green
+        exit 0
+    }
+    Write-Host "This hub can NOT be recovered from outside yet. Fix the MISSING items above." -ForegroundColor Red
+    exit 1
+}
 if ($RepairRustDesk) {
     Write-Step "Repair mode: RustDesk Direct IP + Firewall + Verification"
     $ok = Repair-RustDeskDirectIp -Strict -Password $effectiveRustDeskPassword
@@ -1337,6 +1410,24 @@ if ($sshdPendingReboot) {
 }
 
 # ---------------------------------------------------------------------------
+# Step 9b: Hub recovery access (mandatory on the hub)
+# ---------------------------------------------------------------------------
+$recoveryOk = $true
+if (-not $isHub) {
+    # Peers: the hub sets the RustDesk password over SSH on approval; Tailscale must be up before anyone logs in.
+    $peerTsExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    if (Test-Path -LiteralPath $peerTsExe) {
+        & $peerTsExe set --unattended=true | Out-Null
+        if ($LASTEXITCODE -eq 0) { Write-Ok "Tailscale stays connected before login (unattended mode)." }
+        else { Write-Warn "tailscale set --unattended failed (exit $LASTEXITCODE); log in to Tailscale, then re-run." }
+    }
+}
+if ($isHub) {
+    Write-Step "Step 9b: Making this hub recoverable from outside"
+    $recoveryOk = Set-HubRecoveryAccess -Root $bridgeRoot -Password $effectiveRustDeskPassword -Port (Get-HubDashboardPort -Hub $hubInfo.Hub)
+}
+
+# ---------------------------------------------------------------------------
 # Step 10: Run local verification tests
 # ---------------------------------------------------------------------------
 if ($sshdPendingReboot) {
@@ -1369,5 +1460,9 @@ if ($sshdPendingReboot) {
     if (-not $LockDownSsh) {
         Write-Host "Next steps: Run Register-PeerKey.ps1 -HostId $HostId, verify SSH key auth from the hub, then re-run Install-Bridge.ps1 -HostId $HostId -LockDownSsh." -ForegroundColor Yellow
     }
+}
+if (-not $recoveryOk) {
+    Write-Host "INCOMPLETE: this hub can NOT be recovered from outside after a reboot (see the MISSING items in Step 9b)." -ForegroundColor Red
+    exit 1
 }
 exit 0
